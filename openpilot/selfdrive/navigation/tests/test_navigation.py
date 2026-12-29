@@ -619,6 +619,114 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
       ("off ramp", "right"), ("turn", "right"),
     ])
 
+  def test_google_maps_deviation_triggers_dense_rematch(self):
+    """Debounced cross-track drift vs Rivian polyline forces a dense rematch."""
+    # Build a northbound Rivian corridor and a parallel Mapbox-matched route ~90 m east
+    pts = [(i * 50.0 / 111320.0, 0.0) for i in range(40)]  # (lat, lon)
+    encoded = self._encode_latlon(pts)
+    dest = {"latitude": pts[-1][0], "longitude": 0.0}
+    self.values["NavDestination"] = dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=encoded, destination=dest, updated_at=self.NOW, stop_index=0,
+    )
+    self.engine.last_position = (0.0, pts[5][0])
+    self.engine._v_ego_ms = 12.0
+    ok = mapbox_response([
+      {"geometry": {"coordinates": [[0.0, lat] for lat, _ in pts]}, "distance": 2000, "duration": 120,
+       "bannerInstructions": [{"distanceAlongGeometry": 100, "primary": {
+         "text": "Continue", "type": "turn", "modifier": "right"}}]},
+    ])
+    with patch("requests.get", return_value=ok), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((0.0, pts[-1][0]), stop_index=0)
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_RIVIAN)
+
+    # Inject drifted matched geometry (~90 m east)
+    drifted = [np.array([[0.00085, lat], [0.00085, lat + 0.0004]], dtype=np.float64)
+               for lat, _ in pts[::4]]
+    self.engine.route_geometry = drifted
+    self.engine.step_idx = 0
+    self.engine.route = [{"distance": 100, "duration": 10, "bannerInstructions": []}] * len(drifted)
+    self.engine.deviation_recompute_hold = 0
+    self.engine.recompute_hold = 99
+    self.engine.polyline_recompute_hold = 99
+
+    rematch = mapbox_response([
+      {"geometry": {"coordinates": [[0.0, lat] for lat, _ in pts]}, "distance": 2000, "duration": 120,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=rematch) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW), \
+         patch("openpilot.selfdrive.navigation.navd.sample_dense_rematch_coordinates",
+               wraps=rivian_rm.sample_dense_rematch_coordinates) as dense:
+      # Debounce: need DEVIATION_COUNTER_MIN+1 consecutive detections
+      for _ in range(rivian_rm.DEVIATION_COUNTER_MIN):
+        self.engine.recompute_route(gps_ok=True)
+        self.assertEqual(get.call_count, 0)
+      self.engine.recompute_route(gps_ok=True)
+      self.assertGreaterEqual(get.call_count, 1)
+      self.assertTrue(dense.called)
+
+  def test_multi_stop_clears_stale_maneuvers_before_rematch(self):
+    """Stop advance clears the finished leg's route before the next Directions call."""
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[-126.4, 43.2], [-126.45, 43.25]]}, "distance": 500, "duration": 40,
+       "bannerInstructions": [{"distanceAlongGeometry": 100, "primary": {
+         "text": "Arrive", "type": "arrive", "modifier": ""}}]},
+    ])
+    with patch("requests.get", return_value=response), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((-126.453, 43.252), stop_index=0)
+    self.assertIsNotNone(self.engine.route)
+    self.assertEqual(self.engine.requested_stop_index, 0)
+
+    # Advance NavDestination + handoff to the next stop (charger)
+    next_dest = {"latitude": 43.30, "longitude": -126.50}
+    self.values["NavDestination"] = next_dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=self.GOOGLE_POLY, destination=next_dest,
+      updated_at=self.NOW, stop_index=1, trip_id="t-ms",
+    )
+    next_response = mapbox_response([
+      {"geometry": {"coordinates": [[-126.45, 43.25], [-126.50, 43.30]]}, "distance": 800, "duration": 60,
+       "bannerInstructions": [{"distanceAlongGeometry": 200, "primary": {
+         "text": "Turn left", "type": "turn", "modifier": "left"}}]},
+    ])
+    cleared = []
+
+    def _track_clear(*args, **kwargs):
+      cleared.append(True)
+      return RouteEngine.clear_route(self.engine, *args, **kwargs)
+
+    with patch("requests.get", return_value=next_response) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW), \
+         patch.object(self.engine, "clear_route", side_effect=_track_clear):
+      self.engine.polyline_recompute_hold = 0
+      self.engine.recompute_route(gps_ok=True)
+    self.assertTrue(cleared)  # stale maneuvers dropped
+    self.assertEqual(get.call_count, 1)
+    self.assertEqual(self.engine.requested_stop_index, 1)
+    self.assertIsNotNone(self.engine.route)
+
+  @staticmethod
+  def _encode_latlon(points):
+    result = []
+    prev_lat = prev_lon = 0
+
+    def _write(value):
+      value = ~(value << 1) if value < 0 else (value << 1)
+      while value >= 0x20:
+        result.append(chr((0x20 | (value & 0x1F)) + 63))
+        value >>= 5
+      result.append(chr(value + 63))
+
+    for lat, lon in points:
+      ilat, ilon = round(lat * 1e5), round(lon * 1e5)
+      _write(ilat - prev_lat)
+      _write(ilon - prev_lon)
+      prev_lat, prev_lon = ilat, ilon
+    return "".join(result)
+
 
 class TestTiles(unittest.TestCase):
   def test_pmtiles_format(self):

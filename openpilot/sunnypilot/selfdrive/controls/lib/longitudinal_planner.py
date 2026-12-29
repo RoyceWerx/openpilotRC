@@ -166,6 +166,7 @@ class LongitudinalPlannerSP:
     navGuided.turnAngleDeg = float(self.nav_guided.geometry_turn_angle_deg)
     navGuided.maneuverKind = int(self.nav_guided.maneuver_kind)
     navGuided.geometryValid = bool(self.nav_guided.geometry_from_route)
+    navGuided.routeSource = str(getattr(self.nav_guided, "route_source", "") or "")
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit

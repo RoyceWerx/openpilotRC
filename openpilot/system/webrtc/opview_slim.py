@@ -76,6 +76,7 @@ OPVIEW_FIELDS: dict[str, dict] = {
       "awaitingConfirm": True, "aboutToFire": True,
       "maneuverDirection": True, "maneuverDistance": True, "targetSpeed": True,
       "preActionS": True, "turnAngleDeg": True, "maneuverKind": True, "geometryValid": True,
+      "routeSource": True,  # rivian_google_maps | mapbox_fallback
     },
     "longitudinalPlanSource": True,
   },

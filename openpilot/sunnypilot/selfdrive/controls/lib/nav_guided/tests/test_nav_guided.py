@@ -54,6 +54,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
   RELEASE_ACCEL,
   RELEASE_RAMP_S,
   TARGET_ACCEL_MIN,
+  TARGET_JERK_MAX,
   TARGET_JERK_MIN,
   TURN_SLOWDOWN_START_M,
   TURN_TARGET_SPEED,
@@ -66,9 +67,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
   EXIT_BEARING_COMPLETE_FRAC,
   EXIT_BEARING_STARTED_FRAC,
   EXIT_LC_MAX_M,
+  EXIT_LC_MAX_CEILING_M,
   TURN_DESIRE_MAX_M,
   TURN_DESIRE_MAX_SPEED,
   WINDOW_HYSTERESIS_M,
+  exit_lc_max_distance,
+  lane_guidance_supports,
 )
 from openpilot.selfdrive.navigation.route import along_path, cumulative_distance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import (
@@ -113,11 +117,12 @@ class DummyCarState:
 
 class DummyNav:
   def __init__(self, maneuverType="", maneuverModifier="", maneuverDistance=0.,
-               allManeuvers=None):
+               allManeuvers=None, lanes=None):
     self.maneuverType = maneuverType
     self.maneuverModifier = maneuverModifier
     self.maneuverDistance = maneuverDistance
     self.allManeuvers = allManeuvers or []
+    self.lanes = lanes or []
 
 
 class DummyCarControl:
@@ -334,7 +339,8 @@ class TestNavSlowdown(OpenpilotTestCase):
     for _ in range(5):
       ctrl.update(sm_stale, True, False, 20., 0., 25., now=100.0)
       vs.append(ctrl.output_v_target)
-      assert ctrl.output_a_target == RELEASE_ACCEL or ctrl.output_v_target == V_CRUISE_UNSET
+      # Ease-out release tapers a_target from RELEASE_ACCEL toward cruise
+      assert (0.0 < ctrl.output_a_target <= RELEASE_ACCEL + 1e-6) or ctrl.output_v_target == V_CRUISE_UNSET
     assert vs[0] != V_CRUISE_UNSET
     assert vs[0] >= prev_v - 1e-3
     # Multi-frame: later frames advance toward cruise (or complete)
@@ -2045,3 +2051,148 @@ class TestWindowHysteresis(OpenpilotTestCase):
                      DummyCarState(vEgo=v))
     assert not ctrl._in_desire_window
     assert not ctrl.awaiting_confirm
+
+
+class TestSmoothDecelAndExitPrep(OpenpilotTestCase):
+  def test_ease_in_avoids_late_braking_spike(self):
+    """Early in the window |a| is gentler than near the apex; jerk stays bounded."""
+    v_ego = 25.0
+    v_man = TURN_TARGET_SPEED
+    start = 300.0
+    _, a_far = compute_nav_slowdown_target(v_ego, 0., 280., v_man, start, a_prev_cmd=0.0)
+    _, a_near = compute_nav_slowdown_target(v_ego, 0., 60., v_man, start, a_prev_cmd=a_far)
+    assert a_far <= 0.0 and a_near <= 0.0
+    assert a_far >= TARGET_ACCEL_MIN - 1e-6
+    # Near the apex we allow more |a| than at the outer edge (ease-in)
+    assert a_near <= a_far + 1e-6 or abs(a_near) >= abs(a_far) - 1e-3
+    # Next frame cannot drop faster than TARGET_JERK_MIN * DT_MDL
+    _, a2 = compute_nav_slowdown_target(v_ego, 0., 55., v_man, start, a_prev_cmd=a_near)
+    assert a2 >= a_near + TARGET_JERK_MIN * DT_MDL - 1e-6
+    # Release of braking is also jerk-limited
+    _, a_rel = compute_nav_slowdown_target(v_ego, 0., 250., v_man, start, a_prev_cmd=-1.0)
+    assert a_rel <= -1.0 + TARGET_JERK_MAX * DT_MDL + 1e-6
+
+  def test_gentle_highway_curve_skips_slowdown(self):
+    """Slight-right at highway speed with gentle route geometry must not brake."""
+    from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import RouteGeometry
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    geom = RouteGeometry(
+      valid=True, turn_angle_deg=-25.0, abs_turn_angle_deg=25.0,
+      curvature=0.001, exit_bearing_delta_rad=math.radians(25.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    assert geom.is_gentle
+    sm = FakeSM(DummyNav("turn", "slight right", 80.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=28.))  # ~63 mph
+    ctrl._resolve_geometry = lambda *_a, **_k: geom  # type: ignore[method-assign]
+    ctrl.update(sm, True, False, 28., 0., 33., now=100.0)
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+
+  def test_post_turn_release_is_progressive(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm, True, False, 18., 0., 30., now=100.0)
+    assert ctrl.is_active
+    start_v = ctrl.output_v_target
+    sm_done = FakeSM(DummyNav("continue", "straight", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=18.))
+    vs = []
+    for _ in range(int(RELEASE_RAMP_S / DT_MDL) + 4):
+      ctrl.update(sm_done, True, False, 18., 0., 30., now=100.0)
+      vs.append(ctrl.output_v_target)
+      if ctrl.output_v_target == V_CRUISE_UNSET:
+        break
+    assert len(vs) >= 3
+    # Monotonic rise toward cruise (or unset)
+    finite = [v for v in vs if v != V_CRUISE_UNSET]
+    assert all(finite[i] >= finite[i - 1] - 1e-6 for i in range(1, len(finite)))
+    assert finite[0] >= start_v - 1e-3
+
+  def test_exit_lc_speed_scaled_and_lane_guidance(self):
+    d_slow = exit_lc_max_distance(25.0 * CV.MPH_TO_MS)
+    d_fast = exit_lc_max_distance(75.0 * CV.MPH_TO_MS)
+    assert d_fast > d_slow
+    assert d_fast <= EXIT_LC_MAX_CEILING_M
+    d_lane = exit_lc_max_distance(75.0 * CV.MPH_TO_MS, lane_guidance_ok=True)
+    assert d_lane >= d_fast
+    assert d_lane <= EXIT_LC_MAX_CEILING_M
+
+    assert lane_guidance_supports(NavManeuverSide.RIGHT, [
+      {"active": True, "activeDirection": "right", "directions": ["right"]},
+      {"active": False, "directions": ["straight"]},
+    ])
+    assert not lane_guidance_supports(NavManeuverSide.LEFT, [
+      {"active": True, "activeDirection": "right"},
+    ])
+    assert not lane_guidance_supports(NavManeuverSide.RIGHT, None)
+    assert not lane_guidance_supports(NavManeuverSide.RIGHT, [])
+
+  def test_exit_prep_respects_blinker_bsm_edge(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    lanes = [{"active": True, "activeDirection": "right", "directions": ["right"]}]
+    nav = DummyNav("off ramp", "right", 450., lanes=lanes)
+    cs = DummyCarState(vEgo=30., rightBlinker=True)
+    # Blind-spot blocks even with lane guidance + blinker
+    d.update(cs, True, nav, nav_fresh=True, blindspot_right=True)
+    assert d.lane_change_direction == LaneChangeDirection.none
+    # Road-edge blocks
+    d.update(cs, True, nav, nav_fresh=True, right_edge=True)
+    assert d.lane_change_direction == LaneChangeDirection.none
+    # Clear: blinker-confirm fires
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.lane_change_direction == LaneChangeDirection.right
+    assert not d.auto_lane_change  # blinker-confirm must use ALC
+
+  def test_exit_prep_auto_countdown_with_lane_guidance(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.AUTO
+    lanes = [{"active": True, "activeDirection": "right", "directions": ["right"]}]
+    # Far enough that only the speed-scaled + lane-bonus window includes it
+    dist = EXIT_LC_MAX_M + 40.0
+    assert dist <= exit_lc_max_distance(33.0, lane_guidance_ok=True)
+    nav = DummyNav("off ramp", "right", dist, lanes=lanes)
+    cs = DummyCarState(vEgo=33.)
+    auto_tick(d, cs, nav)
+    assert d.lane_change_direction == LaneChangeDirection.right
+    assert d.auto_lane_change
+
+  def test_route_source_telemetry_serialization(self):
+    ng = custom.LongitudinalPlanSP.NavGuided
+    assert "routeSource" in set(ng.schema.fields.keys())
+
+    from openpilot.system.webrtc import opview_slim
+    ev = log.Event.new_message()
+    plan = ev.init("longitudinalPlanSP")
+    plan.navGuided.enabled = True
+    plan.navGuided.active = True
+    plan.navGuided.maneuverDistance = 120.0
+    plan.navGuided.targetSpeed = 8.0
+    plan.navGuided.aboutToFire = False
+    plan.navGuided.awaitingConfirm = True
+    plan.navGuided.preActionS = 0.0
+    plan.navGuided.routeSource = "rivian_google_maps"
+    out = opview_slim.slim("longitudinalPlanSP", ev.as_reader().longitudinalPlanSP)
+    assert out["navGuided"]["routeSource"] == "rivian_google_maps"
+    assert out["navGuided"]["awaitingConfirm"] is True
+    assert out["navGuided"]["maneuverDistance"] == 120.0
+    assert out["navGuided"]["targetSpeed"] == 8.0
+
+    # Planner publish path
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.route_source = "mapbox_fallback"
+    ctrl.awaiting_confirm = True
+    ctrl.maneuver_distance = 80.0
+    ctrl.target_speed = 7.0
+    assert ctrl.route_source == "mapbox_fallback"

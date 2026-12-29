@@ -53,8 +53,51 @@ ROUNDABOUT_DESIRE_MAX_SPEED = 20.0 * CV.MPH_TO_MS
 EXIT_LC_MAX_M = 400.0
 EXIT_LC_MIN_M = 40.0
 EXIT_LC_MIN_SPEED = 20.0 * CV.MPH_TO_MS
+# Speed-scaled outer window: at 75 mph open earlier so multi-lane prep has room.
+EXIT_LC_TIME_S = 14.0          # seconds of lookahead at cruise
+EXIT_LC_MAX_CEILING_M = 550.0  # hard cap (Mapbox / vision horizon)
+EXIT_LC_LANE_BONUS_M = 80.0    # extra when banner lane guidance confirms the side
 
 NAV_STALE_S = 3.0
+
+
+def exit_lc_max_distance(v_ego: float, *, lane_guidance_ok: bool = False) -> float:
+  """Speed-scaled highway-exit LC window outer edge (meters)."""
+  speed_m = max(float(v_ego), EXIT_LC_MIN_SPEED) * EXIT_LC_TIME_S
+  d_max = float(min(EXIT_LC_MAX_CEILING_M, max(EXIT_LC_MAX_M, speed_m)))
+  if lane_guidance_ok:
+    d_max = min(EXIT_LC_MAX_CEILING_M, d_max + EXIT_LC_LANE_BONUS_M)
+  return d_max
+
+
+def lane_guidance_supports(side: NavManeuverSide, lanes) -> bool:
+  """True when navInstruction.lanes has an active lane whose activeDirection matches side.
+
+  Fail-safe: missing / empty / malformed lanes → False (no early window bonus).
+  """
+  if side == NavManeuverSide.NONE or lanes is None:
+    return False
+  want = "left" if side == NavManeuverSide.LEFT else "right" if side == NavManeuverSide.RIGHT else ""
+  if not want:
+    return False
+  try:
+    items = list(lanes)
+  except TypeError:
+    return False
+  for lane in items:
+    try:
+      if isinstance(lane, dict):
+        active = bool(lane.get("active", False))
+        direction = (lane.get("activeDirection") or lane.get("active_direction") or "")
+      else:
+        active = bool(getattr(lane, "active", False))
+        direction = getattr(lane, "activeDirection", None) or getattr(lane, "active_direction", None) or ""
+      direction = str(direction).strip().lower()
+      if active and want in direction:
+        return True
+    except Exception:
+      continue
+  return False
 
 # Exit-bearing completion: once heading change reaches this fraction of the
 # geometry turn angle, the turn is "far enough" — stop re-pulsing (started).
@@ -442,8 +485,12 @@ class NavGuidedDesire:
         self._prev_right_blinker = CS.rightBlinker
         return
 
-      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, EXIT_LC_MAX_M)
+      lanes = getattr(nav_instruction, "lanes", None)
+      lane_ok = lane_guidance_supports(maneuver.side, lanes)
+      d_max = exit_lc_max_distance(CS.vEgo, lane_guidance_ok=lane_ok)
+      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, d_max)
       speed_ok = CS.vEgo >= EXIT_LC_MIN_SPEED
+      # Hard Level 2: never bypass blind-spot or road-edge checks
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
       if in_window and speed_ok and not blindspot and not edge:

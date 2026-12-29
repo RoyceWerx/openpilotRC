@@ -14,7 +14,7 @@ from openpilot.selfdrive.navigation import rivian_route_match as rm
 from openpilot.selfdrive.navigation.rivian_feed import DestinationWriter, TripTracker, decode_trip_info
 from openpilot.selfdrive.navigation.rivian_vehicle import decode_polyline
 from openpilot.selfdrive.navigation.tests.test_rivian import (
-  NOW, FakeParams, feed, place, trip_info, trip_progress, TRIP_INFO, TRIP_PROGRESS,
+  NOW, FakeParams, charger, feed, place, trip_info, trip_progress, TRIP_INFO, TRIP_PROGRESS,
 )
 
 # Google's documented example polyline
@@ -213,3 +213,154 @@ def test_encode_roundtrip_for_fixtures():
   decoded = decode_polyline(_encode_latlon(pts))
   assert len(decoded) == 5
   assert decoded[0][0] == pytest.approx(pts[0][0], abs=1e-5)
+
+
+# ---- Google Maps off-route deviation + dense rematch ----
+
+def test_cross_track_zero_when_matched_on_rivian():
+  pts = _straight_points(20, spacing_m=100.0)
+  matched = [(lon, lat) for lat, lon in pts]  # identical corridor
+  assert rm.max_cross_track_m(matched, pts) < 1.0
+
+
+def test_cross_track_detects_urban_drift():
+  pts = _straight_points(30, spacing_m=50.0)
+  # Parallel corridor ~80 m east of the Rivian polyline (urban threshold is 60 m)
+  matched = [(0.0008, lat) for lat, _ in pts]  # ~80–90 m at equator
+  xt = rm.max_cross_track_m(matched, pts)
+  assert xt > rm.XT_URBAN_M
+  needs, xt2, div = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=matched[5], v_ego_ms=12.0,
+  )
+  assert needs and xt2 > rm.XT_URBAN_M and div is not None
+
+
+def test_cross_track_highway_threshold_is_looser():
+  pts = _straight_points(40, spacing_m=100.0)
+  # ~70 m offset: over urban threshold, under highway threshold
+  matched = [(0.00065, lat) for lat, _ in pts]
+  xt = rm.max_cross_track_m(matched, pts)
+  assert rm.XT_URBAN_M < xt < rm.XT_HIGHWAY_M
+  needs_urban, _, _ = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=matched[5], v_ego_ms=10.0,
+  )
+  needs_hwy, _, _ = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=matched[5], v_ego_ms=30.0,
+  )
+  assert needs_urban and not needs_hwy
+
+
+def test_recovery_rematch_when_ego_returns_to_rivian():
+  pts = _straight_points(30, spacing_m=50.0)
+  # Matched route still off, but ego is back on the Rivian corridor
+  matched = [(0.001, lat) for lat, _ in pts]  # far off
+  ego_on = (0.0, pts[10][0])
+  needs, _, div = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=ego_on, v_ego_ms=15.0, previously_deviated=True,
+  )
+  assert needs and div is not None
+  # Without the recovery latch, a pure-ego-on-route case with matched still
+  # drifting is covered by the xt > threshold path above; when matched is
+  # somehow close enough we still require previously_deviated for recovery.
+  close_matched = [(lon, lat) for lat, lon in pts]
+  needs2, _, _ = rm.route_deviation_needs_rematch(
+    matched_lonlat=close_matched, rivian_points_latlon=pts,
+    ego_lonlat=ego_on, v_ego_ms=15.0, previously_deviated=True,
+  )
+  assert needs2  # recovery: ego on Rivian after a prior drift
+
+
+def test_dense_rematch_packs_vias_near_divergence():
+  pts = _straight_points(80, spacing_m=100.0)
+  ego = (0.0, pts[5][0])
+  dest = (0.0, pts[-1][0])
+  div = 40
+  dense = rm.sample_dense_rematch_coordinates(pts, ego, dest, divergence_index=div, max_coords=25)
+  normal = rm.sample_constrained_coordinates(pts, ego, dest, max_coords=25)
+  assert 2 <= len(dense) <= 25
+  assert dense[0] == ego and dense[-1] == dest
+  # Dense sample should place at least one via closer to the divergence than the
+  # evenly-spaced sample's median spacing would imply
+  div_lat = pts[div][0]
+  dense_dists = [abs(lat - div_lat) * 111320.0 for _, lat in dense[1:-1]]
+  normal_dists = [abs(lat - div_lat) * 111320.0 for _, lat in normal[1:-1]]
+  assert min(dense_dists) <= min(normal_dists) + 50.0
+  assert rm.waypoints_param(len(dense)) == f"0;{len(dense) - 1}"
+
+
+def test_dense_rematch_falls_back_without_divergence():
+  pts = _straight_points(20, spacing_m=200.0)
+  ego = (0.0, pts[0][0])
+  dest = (0.0, pts[-1][0])
+  a = rm.sample_dense_rematch_coordinates(pts, ego, dest, divergence_index=None, max_coords=10)
+  b = rm.sample_constrained_coordinates(pts, ego, dest, max_coords=10)
+  assert a == b
+
+
+def test_deviation_failsafe_on_missing_inputs():
+  needs, xt, div = rm.route_deviation_needs_rematch(
+    matched_lonlat=None, rivian_points_latlon=None, ego_lonlat=None,
+  )
+  assert not needs and xt == 0.0 and div is None
+
+
+# ---- Multi-stop / charger-stop handoff ----
+
+def test_multi_stop_charger_handoff_advances_stop_index(tmp_path):
+  t, p = TripTracker(), FakeParams()
+  route_file = str(tmp_path / "rivian_nav_route.json")
+  w = DestinationWriter(p, route_file=route_file, clock=lambda: NOW)
+  feed(t, TRIP_INFO, trip_info(
+    place(1.0, 1.0, "A"), charger(2.0, 2.0), place(3.0, 3.0, "B"),
+    polyline="TRIPOUTLINE", legs=["LEG0", "LEG1", "LEG2"], trip_id="trip-ms",
+  ))
+  note = w.apply(t.target(), polyline=t.active_polyline())
+  assert "set the destination" in note
+  data = json.loads(open(route_file).read())
+  assert data["stopIndex"] == 0
+  assert data["tripId"] == "trip-ms"
+  assert data["hash"] == rm.polyline_hash("LEG0")
+  assert p.store["NavDestination"]["latitude"] == pytest.approx(1.0)
+
+  # Advance past the first place onto the Rivian charger stop
+  feed(t, TRIP_PROGRESS, trip_progress(1))
+  note2 = w.apply(t.target(), polyline=t.active_polyline())
+  assert "charging stop" in note2 or "advanced" in note2
+  data2 = json.loads(open(route_file).read())
+  assert data2["stopIndex"] == 1
+  assert data2["tripId"] == "trip-ms"
+  assert data2["hash"] == rm.polyline_hash("LEG1")
+  assert data2["destination"]["latitude"] == pytest.approx(2.0)
+  assert p.store["NavDestination"]["latitude"] == pytest.approx(2.0)
+
+  # Next: final destination
+  feed(t, TRIP_PROGRESS, trip_progress(2))
+  note3 = w.apply(t.target(), polyline=t.active_polyline())
+  assert note3 is not None
+  data3 = json.loads(open(route_file).read())
+  assert data3["stopIndex"] == 2
+  assert data3["hash"] == rm.polyline_hash("LEG2")
+  assert p.store["NavDestination"]["latitude"] == pytest.approx(3.0)
+
+
+def test_stop_advance_rewrites_handoff_even_if_polyline_hash_unchanged(tmp_path):
+  """Same outline polyline for two stops must still rewrite dest + stopIndex."""
+  t, p = TripTracker(), FakeParams()
+  route_file = str(tmp_path / "rivian_nav_route.json")
+  w = DestinationWriter(p, route_file=route_file, clock=lambda: NOW)
+  feed(t, TRIP_INFO, trip_info(
+    place(1.0, 1.0, "A"), place(2.0, 2.0, "B"),
+    polyline=GOOGLE_POLY, trip_id="same-poly",
+  ))
+  w.apply(t.target(), polyline=t.active_polyline())
+  feed(t, TRIP_PROGRESS, trip_progress(1))
+  note = w.apply(t.target(), polyline=t.active_polyline())
+  assert note is not None
+  data = json.loads(open(route_file).read())
+  assert data["stopIndex"] == 1
+  assert data["destination"]["latitude"] == pytest.approx(2.0)
+  assert data["hash"] == rm.polyline_hash(GOOGLE_POLY)
