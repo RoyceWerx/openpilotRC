@@ -218,6 +218,9 @@ class RoutePolylineCache:
   def __init__(self):
     self._cached: CachedRoutePolyline | None = None
     self._last_segment: int = 0
+    # Cumulative arc length (m) of the latest ego projection on this cache.
+    # None until analyze_route_geometry projects ego onto the current fingerprint.
+    self._last_along_m: float | None = None
     self.hits = 0
     self.misses = 0
     self.builds = 0
@@ -225,6 +228,7 @@ class RoutePolylineCache:
   def reset(self) -> None:
     self._cached = None
     self._last_segment = 0
+    self._last_along_m = None
     self.hits = 0
     self.misses = 0
     self.builds = 0
@@ -237,8 +241,20 @@ class RoutePolylineCache:
   def last_segment(self) -> int:
     return self._last_segment
 
+  @property
+  def last_along_m(self) -> float | None:
+    return self._last_along_m
+
   def set_last_segment(self, segment: int) -> None:
     self._last_segment = max(0, int(segment))
+
+  def set_last_along_m(self, along_m: float) -> None:
+    self._last_along_m = float(along_m)
+
+  def set_ego_projection(self, segment: int, along_m: float) -> None:
+    """Record the latest ego segment index + cumulative along-path meters."""
+    self.set_last_segment(segment)
+    self.set_last_along_m(along_m)
 
   def get_or_build(self, coords: np.ndarray | None,
                    recv_time: float = 0.0) -> CachedRoutePolyline | None:
@@ -261,6 +277,7 @@ class RoutePolylineCache:
       return None
     self._cached = built
     self._last_segment = 0
+    self._last_along_m = None
     self.builds += 1
     return self._cached
 
@@ -400,7 +417,7 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
       cached, ego_lon, ego_lat, last_seg, force_full=force_full,
     )
     if cache is not None:
-      cache.set_last_segment(seg_idx)
+      cache.set_ego_projection(seg_idx, along_m)
   except Exception:
     return empty
   if lateral_m > 40.0:

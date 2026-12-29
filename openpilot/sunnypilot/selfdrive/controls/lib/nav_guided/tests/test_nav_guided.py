@@ -35,6 +35,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   FALLBACK_ROUNDABOUT_DEFAULT,
   ROUNDABOUT_SPEED_MAX,
   RoutePolylineCache,
+  TURN_SPEED_MIN,
   analyze_route_geometry,
   build_route_cache,
   desire_distance_window,
@@ -69,7 +70,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
   TURN_DESIRE_MAX_SPEED,
   WINDOW_HYSTERESIS_M,
 )
-from openpilot.selfdrive.navigation.route import along_path
+from openpilot.selfdrive.navigation.route import along_path, cumulative_distance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import (
   PRE_ACTION_MAX_S,
   PRE_ACTION_MIN_S,
@@ -1772,6 +1773,60 @@ class TestEgoEnuProjection(OpenpilotTestCase):
     del n
 
 
+def _polyline_early_turn_then_highway(straight_m: float = 2600.0,
+                                      *,
+                                      followup_kink: bool = False,
+                                      kink_after_exit_m: float = 80.0,
+                                      extreme_kink: bool = False) -> tuple[np.ndarray, float, float, float, float]:
+  """Sharp 90° near trip start (~100 m), then a long straight to a distant exit.
+
+  Returns (route, ego_lon, ego_lat, exit_maneuver_distance, ego_along_m).
+  Ego sits on the highway just before the exit (along_m > 2000).
+  When followup_kink is set, a tight curve is placed kink_after_exit_m past the exit.
+  """
+  # Approach north to a right-angle corner at ~100 m from route start
+  approach = np.linspace(0.0, 100.0, 12)
+  xy_approach = np.column_stack([np.zeros(len(approach)), approach])
+  # Turn east, then long straight highway
+  east_end = straight_m
+  east = np.linspace(0.0, east_end, max(40, int(straight_m / 25)))
+  xy_east = np.column_stack([east[1:], np.full(len(east) - 1, 100.0)])
+  parts = [xy_approach, xy_east]
+  if followup_kink:
+    # After the exit apex: continue a bit, then a sharp south kink
+    kink_start = east_end
+    pre = np.linspace(kink_start, kink_start + kink_after_exit_m, 6)
+    xy_pre = np.column_stack([pre[1:], np.full(len(pre) - 1, 100.0)])
+    # Extreme kink: nearly 180° hairpin; otherwise ~90° south
+    if extreme_kink:
+      south = np.linspace(100.0, 100.0 - 30.0, 8)
+      west = np.linspace(kink_start + kink_after_exit_m, kink_start + kink_after_exit_m - 30.0, 8)
+      xy_kink = np.column_stack([west, south])
+    else:
+      south = np.linspace(100.0, 40.0, 10)
+      xy_kink = np.column_stack([
+        np.full(len(south), kink_start + kink_after_exit_m),
+        south,
+      ])
+    parts.extend([xy_pre, xy_kink[1:]])
+
+  xy = np.vstack(parts)
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+
+  # Ego ~50 m before the exit (exit at end of the long east arm)
+  exit_along = 100.0 + east_end  # corner + full east run
+  ego_along = exit_along - 50.0
+  assert ego_along > 2000.0
+  # Interpolate ego lon/lat at ego_along via route distances
+  dists = cumulative_distance(route)
+  ego_lon = float(np.interp(ego_along, dists, route[:, 0]))
+  ego_lat = float(np.interp(ego_along, dists, route[:, 1]))
+  maneuver_distance = exit_along - ego_along  # ~50 m
+  return route, ego_lon, ego_lat, maneuver_distance, ego_along
+
+
 class TestChainCurvatureWithoutAllManeuvers(OpenpilotTestCase):
   def test_exit_clamps_via_route_curvature_when_all_maneuvers_empty(self):
     """Chained exit slowdown works from peak_curvature_lookahead alone."""
@@ -1780,14 +1835,18 @@ class TestChainCurvatureWithoutAllManeuvers(OpenpilotTestCase):
     ctrl.enabled = True
     ctrl.frame = 1
 
-    # Right-angle route: sharp curvature ahead while still approaching the corner
+    # Right-angle route: treat a point before the corner as the "exit" so the
+    # sharp corner sits inside the post-apex lookahead window.
     route, lon, lat, dist = _polyline_right_angle(n_arm=16)
     cached = build_route_cache(route, 5.0)
     assert cached is not None
     ctrl._route_cache._cached = cached
-    # along≈40 m to corner; lookahead from 40 m must see the apex
-    approach_m = 40.0
-    kappa = peak_curvature_lookahead(cached, approach_m, 120.0)
+    # Corner at along≈80 m. Ego at 20 m, remaining 20 m → center 40; window [40,160]
+    # includes the corner (looks ahead past the exit for the chained turn).
+    ego_along_m = 20.0
+    approach_m = 20.0
+    ctrl._route_cache.set_last_along_m(ego_along_m)
+    kappa = peak_curvature_lookahead(cached, ego_along_m + approach_m, 120.0)
     assert kappa > 1e-4
 
     nav = DummyNav("off ramp", "right", approach_m, allManeuvers=[])  # empty — no banner chain
@@ -1800,6 +1859,90 @@ class TestChainCurvatureWithoutAllManeuvers(OpenpilotTestCase):
     # Empty allManeuvers still clamps below the gentle exit floor when curvature is sharp
     assert chained < EXIT_GENTLE_FLOOR
     del dist, lon, lat
+
+  def test_mid_trip_exit_ignores_early_route_turn(self):
+    """Kilometers into a trip: early driveway turn must not clamp a highway exit."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+
+    route, lon, lat, dist, ego_along = _polyline_early_turn_then_highway(2600.0)
+    cached = build_route_cache(route, 7.0)
+    assert cached is not None
+    ctrl._route_cache._cached = cached
+    ctrl._route_cache.set_ego_projection(0, ego_along)
+
+    # Early-route apex (~100 m) is sharp — relative-distance bug would sample here
+    kappa_early = peak_curvature_lookahead(cached, 0.0, 200.0)  # window [0,200] covers turn
+    assert kappa_early > 1e-4
+    # Correct absolute center (ego along + remaining) is on straight highway past early turn
+    kappa_correct = peak_curvature_lookahead(cached, ego_along + dist, 120.0)
+    assert kappa_correct < 1e-3 or kappa_correct < kappa_early * 0.25
+
+    maneuver = parse_nav_maneuver("off ramp", "slight right", dist)
+    sm = FakeSM(DummyNav("off ramp", "slight right", dist, allManeuvers=[]),
+                recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    v_exit = 45.0 * CV.MPH_TO_MS
+    chained = ctrl._chain_followup_speed(sm, maneuver, dist, v_exit)
+    # No follow-up curve → curvature clamp must not fire; allManeuvers empty → None
+    assert chained is None
+    # Contrast: pre-fix bug used bare maneuverDistance as absolute along —
+    # with along_m=0 and distance≈40 the window lands on the early driveway turn.
+    ctrl._route_cache.set_last_along_m(0.0)
+    falsely = ctrl._chain_followup_speed(sm, maneuver, 40.0, v_exit)
+    assert falsely is not None
+    assert falsely < v_exit
+    del lon, lat
+
+  def test_mid_trip_exit_clamps_followup_kink_with_floor(self):
+    """Tight curve ~80 m past a mid-trip exit clamps; extreme kink floors at TURN_SPEED_MIN."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+
+    route, lon, lat, dist, ego_along = _polyline_early_turn_then_highway(
+      2600.0, followup_kink=True, kink_after_exit_m=80.0, extreme_kink=True,
+    )
+    cached = build_route_cache(route, 8.0)
+    assert cached is not None
+    ctrl._route_cache._cached = cached
+    ctrl._route_cache.set_ego_projection(0, ego_along)
+
+    kappa = peak_curvature_lookahead(cached, ego_along + dist, 120.0)
+    assert kappa > 1e-4
+
+    maneuver = parse_nav_maneuver("off ramp", "right", dist)
+    sm = FakeSM(DummyNav("off ramp", "right", dist, allManeuvers=[]),
+                recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    v_exit = 45.0 * CV.MPH_TO_MS
+    chained = ctrl._chain_followup_speed(sm, maneuver, dist, v_exit)
+    assert chained is not None
+    assert chained < v_exit
+    assert chained >= TURN_SPEED_MIN - 1e-9
+    del lon, lat
+
+  def test_chain_curvature_fails_safe_without_along_m(self):
+    """No ego projection yet → skip curvature clamp (do not sample route origin)."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+
+    route, lon, lat, dist, ego_along = _polyline_early_turn_then_highway(2600.0)
+    cached = build_route_cache(route, 9.0)
+    assert cached is not None
+    ctrl._route_cache._cached = cached
+    # Intentionally leave last_along_m as None (fresh cache / no projection)
+    assert ctrl._route_cache.last_along_m is None
+
+    maneuver = parse_nav_maneuver("off ramp", "right", dist)
+    sm = FakeSM(DummyNav("off ramp", "right", dist, allManeuvers=[]),
+                recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    chained = ctrl._chain_followup_speed(sm, maneuver, dist, 45.0 * CV.MPH_TO_MS)
+    assert chained is None
+    del lon, lat, ego_along
 
 
 class TestRoundaboutChordGuard(OpenpilotTestCase):

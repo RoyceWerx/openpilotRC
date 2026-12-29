@@ -31,6 +31,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   A_LAT_COMFORT,
   CHAIN_CURVATURE_LOOKAHEAD_M,
   RoutePolylineCache,
+  TURN_SPEED_MIN,
   fallback_geometry,
   peak_curvature_lookahead,
   resolve_geometry_from_sm,
@@ -278,10 +279,11 @@ class NavGuidedSlowdown:
                             v_current: float) -> float | None:
     """More-restrictive target from a back-to-back turn/roundabout after an exit.
 
-    Uses allManeuvers gap (50–120 m) when present, and always clamps via
-    navRoute peak_curvature_lookahead beyond the current apex — so chained
-    exit → tight turn/roundabout envelopes work even when allManeuvers is
-    empty/absent.
+    Uses allManeuvers gap (50–120 m) when present, and clamps via navRoute
+    peak_curvature_lookahead beyond the current apex when ego has been
+    projected onto the cached polyline (along_m + maneuverDistance). Fail-safe
+    skips the curvature clamp when last_along_m is unknown so a mid-trip exit
+    cannot sample early-route driveway curvature.
     """
     if maneuver is None or not maneuver.valid or maneuver.kind != NavManeuverKind.EXIT:
       return None
@@ -300,14 +302,17 @@ class NavGuidedSlowdown:
         next_geom = fallback_geometry(nxt.kind, nxt.maneuver_modifier)
       v_next = target_speed_from_geometry(nxt.kind, next_geom, nxt.maneuver_modifier)
 
-    # Peak curvature beyond the current apex (route cache) can only tighten —
-    # works with or without allManeuvers so empty lists still chain-clamp.
+    # Peak curvature beyond the current apex — must use cumulative arc length
+    # (ego along + remaining maneuverDistance), not bare maneuverDistance.
     cached = self._route_cache.cached
-    if cached is not None:
+    along_m = self._route_cache.last_along_m
+    if cached is not None and along_m is not None:
       try:
-        kappa_ahead = peak_curvature_lookahead(cached, distance, CHAIN_CURVATURE_LOOKAHEAD_M)
+        kappa_ahead = peak_curvature_lookahead(
+          cached, float(along_m) + float(distance), CHAIN_CURVATURE_LOOKAHEAD_M,
+        )
         if kappa_ahead > 1e-4:
-          v_curve = math.sqrt(A_LAT_COMFORT / kappa_ahead)
+          v_curve = max(TURN_SPEED_MIN, math.sqrt(A_LAT_COMFORT / kappa_ahead))
           v_next = v_curve if v_next is None else min(v_next, v_curve)
       except Exception:
         pass
