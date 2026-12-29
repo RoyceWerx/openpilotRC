@@ -16,7 +16,7 @@ from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, TURN_COOLDOWN
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
@@ -36,7 +36,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   ROUNDABOUT_SPEED_MAX,
   RoutePolylineCache,
   analyze_route_geometry,
+  build_route_cache,
+  desire_distance_window,
   fallback_geometry,
+  peak_curvature_lookahead,
+  project_ego_along_cached,
   target_speed_from_geometry,
   TURN_SPEED_MAX,
   EXIT_SPEED_MIN,
@@ -59,8 +63,13 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
   NavGuidedDesire,
   EXIT_BEARING_COMPLETE_FRAC,
+  EXIT_BEARING_STARTED_FRAC,
   EXIT_LC_MAX_M,
+  TURN_DESIRE_MAX_M,
+  TURN_DESIRE_MAX_SPEED,
+  WINDOW_HYSTERESIS_M,
 )
+from openpilot.selfdrive.navigation.route import along_path
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import (
   PRE_ACTION_MAX_S,
   PRE_ACTION_MIN_S,
@@ -1580,3 +1589,295 @@ class TestChainedManeuvers(OpenpilotTestCase):
       dh.update(DummyCarState(vEgo=7.), True, 0., nav_instruction=nav, nav_fresh=True)
       out.append(dh.desire)
     assert all(d == log.Desire.none for d in out)
+
+
+def _polyline_roundabout(diameter_m: float = 35.0, n: int = 48) -> tuple[np.ndarray, float, float, float]:
+  """Circular roundabout polyline (diameter meters). Ego on the approach ring."""
+  r = diameter_m / 2.0
+  # Approach from south, then clockwise around the circle for ~270°
+  approach = np.linspace(-60.0, -r, 10)
+  xy_approach = np.column_stack([np.zeros(len(approach)), approach])
+  thetas = np.linspace(-math.pi / 2, math.pi, n)  # enter at south, sweep past west/north
+  xy_circle = np.column_stack([r * np.cos(thetas), r * np.sin(thetas)])
+  xy = np.vstack([xy_approach[:-1], xy_circle])
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  # Ego ~25 m before the ring entry
+  ego_lat = (-r - 25.0) / M_PER_DEG_LAT
+  ego_lon = 0.0
+  maneuver_distance = 25.0
+  return route, ego_lon, ego_lat, maneuver_distance
+
+
+def _long_polyline(n: int = 4000) -> tuple[np.ndarray, float, float]:
+  """Multi-thousand-point northbound route for ENU projection parity tests."""
+  north = np.linspace(0.0, float(n), n)
+  xy = np.column_stack([np.zeros(n), north])
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  # Ego near the middle
+  mid = n // 2
+  return route, float(lon[mid]), float(lat[mid])
+
+
+class TestExitBearingBlinkerConfirmRelease(OpenpilotTestCase):
+  def test_blinker_confirm_releases_lane_turn_on_exit_bearing(self):
+    """Held blinker + LaneTurnDesire must release when nav exit-bearing completes."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.lane_turn_controller.enabled = True
+    dh.lane_turn_controller.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+
+    nav = DummyNav("turn", "right", 40.)
+    geom = fallback_geometry(NavManeuverKind.TURN, "right")
+    cs = DummyCarState(vEgo=7., rightBlinker=True, steeringAngleDeg=-40.)
+
+    # Fire turn desire with blinker held (nav + LaneTurnController agree)
+    for _ in range(5):
+      dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert dh.lane_turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+
+    # Latch turn_started via exit-bearing started frac (still below complete)
+    dh.turn_heading = EXIT_BEARING_STARTED_FRAC * geom.exit_bearing_delta_rad + 0.05
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert dh.turn_started
+    assert not dh.nav_guided.turn_complete
+    assert dh.lane_turn_direction == TurnDirection.turnRight
+
+    # Sweep past EXIT_BEARING_COMPLETE_FRAC while blinker stays on
+    dh.turn_heading = EXIT_BEARING_COMPLETE_FRAC * geom.exit_bearing_delta_rad + 0.05
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert dh.nav_guided.turn_complete
+    assert dh.nav_guided.completed_turn_direction == TurnDirection.turnRight
+    assert dh.lane_turn_direction == TurnDirection.none
+    assert dh.desire == log.Desire.none
+    # TURN_COOLDOWN arms from the started latch when desire clears
+    assert dh.turn_cooldown == TURN_COOLDOWN
+
+  def test_stock_lane_turn_unaffected_when_nav_off(self):
+    """LaneTurnController still holds blinker turn when nav-guided is disabled."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    Params().put_bool("NavGuidedDriving", False)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = False
+    dh.lane_turn_controller.enabled = True
+    dh.lane_turn_controller.param_read_counter = 1  # avoid immediate param re-read clobber
+    dh.lane_turn_controller.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    for _ in range(5):
+      dh.update(cs, True, 0., nav_instruction=DummyNav("turn", "right", 40.), nav_fresh=True)
+    assert dh.lane_turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+    assert not dh.nav_guided.turn_complete
+
+
+class TestHudSpeedGateAligned(OpenpilotTestCase):
+  def test_hud_respects_lane_turn_value_not_hard_25(self):
+    """HUD awaitingConfirm must not arm between LaneTurnValue and 25 mph."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    params = Params()
+    params.put("LaneTurnValue", 20.0)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    ctrl.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    ctrl.frame = 1
+
+    # 22 mph: under hard 25 mph ceiling but above LaneTurnValue → DesireHelper won't fire
+    v = 22.0 * CV.MPH_TO_MS
+    assert v <= TURN_DESIRE_MAX_SPEED
+    assert v > ctrl.lane_turn_value
+    sm = FakeSM(DummyNav("turn", "right", 40.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=v))
+    ctrl.update(sm, True, False, v, 0., 30., now=100.0)
+    assert not ctrl.awaiting_confirm
+    assert not ctrl.about_to_fire
+
+    # 18 mph: under LaneTurnValue → HUD may arm awaitingConfirm
+    v_ok = 18.0 * CV.MPH_TO_MS
+    sm_ok = FakeSM(DummyNav("turn", "right", 40.), recv_time=99.5,
+                   car_state=DummyCarState(vEgo=v_ok))
+    ctrl2 = NavGuidedSlowdown()
+    ctrl2.enabled = True
+    ctrl2.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    ctrl2.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    ctrl2.frame = 1
+    ctrl2.update(sm_ok, True, False, v_ok, 0., 30., now=100.0)
+    assert ctrl2.awaiting_confirm
+
+
+class TestEgoEnuProjection(OpenpilotTestCase):
+  def test_enu_projection_matches_along_path(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    cached = build_route_cache(route, 0.0)
+    assert cached is not None
+    along_ref, lat_ref = along_path(route, (lon, lat))
+    along_m, lateral_m, seg = project_ego_along_cached(cached, lon, lat, 0, force_full=True)
+    assert abs(along_m - along_ref) < 0.5
+    assert abs(lateral_m - lat_ref) < 0.5
+    assert seg >= 0
+
+  def test_local_window_parity_on_long_route(self):
+    """Local-window search matches full scan on a multi-thousand-point route."""
+    route, lon, lat = _long_polyline(4000)
+    cached = build_route_cache(route, 1.0)
+    assert cached is not None
+    along_full, lat_full, seg_full = project_ego_along_cached(
+      cached, lon, lat, 0, force_full=True,
+    )
+    # Warm local window from the full-scan segment
+    along_win, lat_win, seg_win = project_ego_along_cached(
+      cached, lon, lat, seg_full, force_full=False,
+    )
+    assert abs(along_win - along_full) < 1e-6
+    assert abs(lat_win - lat_full) < 1e-6
+    assert seg_win == seg_full
+
+    # analyze_route_geometry via cache must stay valid and avoid lat/lon re-scan
+    cache = RoutePolylineCache()
+    g1 = analyze_route_geometry(route, lon, lat, 40.0, cache=cache, recv_time=1.0)
+    g2 = analyze_route_geometry(route, lon, lat, 40.0, cache=cache, recv_time=1.0)
+    assert cache.builds == 1
+    assert cache.hits == 1
+    # Geometry may be empty on a straight route — projection still advanced
+    assert cache.last_segment >= 0
+    del g1, g2  # unused when straight; projection side-effect is the assert above
+
+  def test_large_jump_falls_back_to_full_scan(self):
+    route, lon, lat = _long_polyline(2000)
+    cached = build_route_cache(route, 0.0)
+    assert cached is not None
+    # Start near the end, then query near the start with a stale last_segment
+    n = route.shape[0]
+    end_lon, end_lat = float(route[-10, 0]), float(route[-10, 1])
+    along_end, _, seg_end = project_ego_along_cached(cached, end_lon, end_lat, 0, force_full=True)
+    start_lon, start_lat = float(route[5, 0]), float(route[5, 1])
+    along_jump, _, seg_jump = project_ego_along_cached(
+      cached, start_lon, start_lat, seg_end, force_full=False,
+    )
+    along_ref, _, seg_ref = project_ego_along_cached(
+      cached, start_lon, start_lat, 0, force_full=True,
+    )
+    assert abs(along_jump - along_ref) < 0.5
+    assert seg_jump == seg_ref
+    assert along_end > along_jump + 100.0
+    del n
+
+
+class TestChainCurvatureWithoutAllManeuvers(OpenpilotTestCase):
+  def test_exit_clamps_via_route_curvature_when_all_maneuvers_empty(self):
+    """Chained exit slowdown works from peak_curvature_lookahead alone."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+
+    # Right-angle route: sharp curvature ahead while still approaching the corner
+    route, lon, lat, dist = _polyline_right_angle(n_arm=16)
+    cached = build_route_cache(route, 5.0)
+    assert cached is not None
+    ctrl._route_cache._cached = cached
+    # along≈40 m to corner; lookahead from 40 m must see the apex
+    approach_m = 40.0
+    kappa = peak_curvature_lookahead(cached, approach_m, 120.0)
+    assert kappa > 1e-4
+
+    nav = DummyNav("off ramp", "right", approach_m, allManeuvers=[])  # empty — no banner chain
+    sm = FakeSM(nav, recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    # Direct unit check of the chain helper (curvature-only path)
+    maneuver = parse_nav_maneuver("off ramp", "right", approach_m)
+    chained = ctrl._chain_followup_speed(sm, maneuver, approach_m, 40.0 * CV.MPH_TO_MS)
+    assert chained is not None
+    assert chained < 40.0 * CV.MPH_TO_MS
+    # Empty allManeuvers still clamps below the gentle exit floor when curvature is sharp
+    assert chained < EXIT_GENTLE_FLOOR
+    del dist, lon, lat
+
+
+class TestRoundaboutChordGuard(OpenpilotTestCase):
+  def test_thirty_five_meter_roundabout_caps_at_15mph(self):
+    """±25 m chords would span a 35 m island; shorter chords + 15 mph cap keep entry slow."""
+    route, lon, lat, dist = _polyline_roundabout(35.0)
+    geom = analyze_route_geometry(
+      route, lon, lat, dist, kind=NavManeuverKind.ROUNDABOUT,
+    )
+    # Prefer live geometry; if sparse, fallback still must respect the cap
+    if not geom.valid:
+      geom = fallback_geometry(NavManeuverKind.ROUNDABOUT, "right")
+    v = target_speed_from_geometry(NavManeuverKind.ROUNDABOUT, geom, "right")
+    assert v <= ROUNDABOUT_SPEED_MAX + 1e-6
+    assert v * CV.MS_TO_MPH <= 15.0 + 0.05
+    # Must not look like a gentle highway curve (>18 mph was the old max)
+    assert v < 18.0 * CV.MPH_TO_MS
+
+
+class TestWindowHysteresis(OpenpilotTestCase):
+  def test_desire_no_flicker_on_gps_bounce_at_d_max(self):
+    """±2 m bounce across the outer desire window must not drop an active turn desire."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d.frame = 1
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    geom = fallback_geometry(NavManeuverKind.TURN, "right")
+    _, d_max = desire_distance_window(NavManeuverKind.TURN, geom, 2.0, TURN_DESIRE_MAX_M)
+    assert d_max >= TURN_DESIRE_MAX_M  # sharp geometry may widen the window
+
+    # Enter just inside the window
+    d.update(cs, True, DummyNav("turn", "right", d_max - 1.0), nav_fresh=True, geometry=geom)
+    assert d.turn_direction == TurnDirection.turnRight
+    assert d._in_desire_window
+
+    # Bounce 2 m past d_max (still within WINDOW_HYSTERESIS_M)
+    assert WINDOW_HYSTERESIS_M >= 4.0
+    d.update(cs, True, DummyNav("turn", "right", d_max + 2.0), nav_fresh=True, geometry=geom)
+    assert d._in_desire_window
+    assert d.turn_direction == TurnDirection.turnRight
+
+    # Bounce back inside
+    d.update(cs, True, DummyNav("turn", "right", d_max - 1.0), nav_fresh=True, geometry=geom)
+    assert d.turn_direction == TurnDirection.turnRight
+
+    # Leave past hysteresis band
+    d.update(cs, True, DummyNav("turn", "right", d_max + WINDOW_HYSTERESIS_M + 1.0),
+             nav_fresh=True, geometry=geom)
+    assert not d._in_desire_window
+    assert d.turn_direction == TurnDirection.none
+
+  def test_hud_no_flicker_on_gps_bounce_at_d_max(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.is_enabled = True
+    ctrl.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    ctrl.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    ctrl.frame = 1
+    v = 8.0
+
+    sm = FakeSM(DummyNav("turn", "right", TURN_DESIRE_MAX_M - 1.0), recv_time=50.0,
+                car_state=DummyCarState(vEgo=v))
+    ctrl.update(sm, True, False, v, 0., 25., now=51.0)
+    assert ctrl.awaiting_confirm
+    assert ctrl._in_desire_window
+
+    # ±2 m bounce past d_max — hysteresis keeps HUD armed
+    ctrl._update_hud(parse_nav_maneuver("turn", "right", TURN_DESIRE_MAX_M + 2.0),
+                     TURN_DESIRE_MAX_M + 2.0, 15.0 * CV.MPH_TO_MS, DummyCarState(vEgo=v))
+    assert ctrl._in_desire_window
+    assert ctrl.awaiting_confirm
+
+    # Past hysteresis band — drop
+    ctrl._update_hud(parse_nav_maneuver("turn", "right", TURN_DESIRE_MAX_M + WINDOW_HYSTERESIS_M + 1.0),
+                     TURN_DESIRE_MAX_M + WINDOW_HYSTERESIS_M + 1.0, 15.0 * CV.MPH_TO_MS,
+                     DummyCarState(vEgo=v))
+    assert not ctrl._in_desire_window
+    assert not ctrl.awaiting_confirm

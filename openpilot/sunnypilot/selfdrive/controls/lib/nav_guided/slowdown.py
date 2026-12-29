@@ -36,6 +36,17 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
+  EXIT_LC_MAX_M,
+  EXIT_LC_MIN_M,
+  ROUNDABOUT_DESIRE_MAX_M,
+  ROUNDABOUT_DESIRE_MAX_SPEED,
+  ROUNDABOUT_DESIRE_MIN_M,
+  TURN_DESIRE_MAX_M,
+  TURN_DESIRE_MAX_SPEED,
+  TURN_DESIRE_MIN_M,
+  WINDOW_HYSTERESIS_M,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   FrozenDistanceTracker,
   NavGuidedTriggerMode,
@@ -78,14 +89,7 @@ SLOWDOWN_START_BUFFER_M = 40.0
 
 TARGET_OFFSET_S = 1.0
 NAV_STALE_S = 3.0
-
-# Desire-window distances mirrored for HUD awaitingConfirm / aboutToFire
-TURN_DESIRE_MAX_M = 90.0
-TURN_DESIRE_MIN_M = 2.0
-ROUNDABOUT_DESIRE_MAX_M = 55.0
-ROUNDABOUT_DESIRE_MIN_M = 4.0
-EXIT_LC_MAX_M = 400.0
-EXIT_LC_MIN_M = 40.0
+EXIT_LC_MIN_SPEED = 20.0 * CV.MPH_TO_MS
 
 
 def slowdown_start_distance(v_ego: float, v_target: float, *,
@@ -140,6 +144,8 @@ class NavGuidedSlowdown:
     self.frame = -1
     self.enabled = self.params.get_bool("NavGuidedDriving")
     self.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    # Align HUD / Auto-chime turn gate with DesireHelper (LaneTurnValue soft cap)
+    self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True) or 20.0) * CV.MPH_TO_MS
     self.is_enabled = False
     self.is_active = False
     self.v_target = V_CRUISE_UNSET
@@ -167,6 +173,7 @@ class NavGuidedSlowdown:
     self._pre_action = PreActionCountdown()
     self._maneuver_key = None
     self._last_raw_tick_time: float | None = None
+    self._in_desire_window = False
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -178,6 +185,10 @@ class NavGuidedSlowdown:
         self.trigger_mode = NavGuidedTriggerMode(int(raw if raw is not None else 0))
       except (TypeError, ValueError):
         self.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+      try:
+        self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True) or 20.0) * CV.MPH_TO_MS
+      except (TypeError, ValueError):
+        self.lane_turn_value = 20.0 * CV.MPH_TO_MS
 
   def _clear_hud(self) -> None:
     self.awaiting_confirm = False
@@ -197,7 +208,23 @@ class NavGuidedSlowdown:
     self._distance.reset()
     self._last_raw_tick_time = None
     self._maneuver_key = None
+    self._in_desire_window = False
     self._pre_action.reset()
+
+  def _turn_speed_ok(self, v_ego: float, *, roundabout: bool = False) -> bool:
+    """Same LaneTurnValue clamp as NavGuidedDesire._turn_speed_ok."""
+    hard = ROUNDABOUT_DESIRE_MAX_SPEED if roundabout else TURN_DESIRE_MAX_SPEED
+    cap = min(hard, max(self.lane_turn_value, 5.0 * CV.MPH_TO_MS))
+    return v_ego <= cap
+
+  def _window_with_hysteresis(self, distance: float, d_min: float, d_max: float) -> bool:
+    """Enter at d_max; once inside, stay until distance > d_max + WINDOW_HYSTERESIS_M."""
+    if self._in_desire_window:
+      in_window = d_min <= distance <= (d_max + WINDOW_HYSTERESIS_M)
+    else:
+      in_window = d_min <= distance <= d_max
+    self._in_desire_window = in_window
+    return in_window
 
   def _reset_output(self) -> None:
     self.v_target = V_CRUISE_UNSET
@@ -251,35 +278,42 @@ class NavGuidedSlowdown:
                             v_current: float) -> float | None:
     """More-restrictive target from a back-to-back turn/roundabout after an exit.
 
-    Uses allManeuvers gap (50–120 m) plus navRoute curvature lookahead beyond
-    the current apex so the envelope stays smooth/monotonic through the chain.
+    Uses allManeuvers gap (50–120 m) when present, and always clamps via
+    navRoute peak_curvature_lookahead beyond the current apex — so chained
+    exit → tight turn/roundabout envelopes work even when allManeuvers is
+    empty/absent.
     """
+    if maneuver is None or not maneuver.valid or maneuver.kind != NavManeuverKind.EXIT:
+      return None
+
+    v_next: float | None = None
     try:
       all_m = sm["navInstruction"].allManeuvers if sm is not None else None
     except Exception:
       all_m = None
     nxt = next_chained_maneuver(all_m, maneuver)
-    if nxt is None:
-      return None
+    if nxt is not None:
+      next_geom = resolve_geometry_from_sm(
+        sm, float(nxt.distance), nxt.kind, nxt.maneuver_modifier, cache=self._route_cache,
+      )
+      if not next_geom.valid:
+        next_geom = fallback_geometry(nxt.kind, nxt.maneuver_modifier)
+      v_next = target_speed_from_geometry(nxt.kind, next_geom, nxt.maneuver_modifier)
 
-    next_geom = resolve_geometry_from_sm(
-      sm, float(nxt.distance), nxt.kind, nxt.maneuver_modifier, cache=self._route_cache,
-    )
-    if not next_geom.valid:
-      next_geom = fallback_geometry(nxt.kind, nxt.maneuver_modifier)
-    v_next = target_speed_from_geometry(nxt.kind, next_geom, nxt.maneuver_modifier)
-
-    # Peak curvature beyond the current apex (route cache) can only tighten the floor
+    # Peak curvature beyond the current apex (route cache) can only tighten —
+    # works with or without allManeuvers so empty lists still chain-clamp.
     cached = self._route_cache.cached
     if cached is not None:
       try:
         kappa_ahead = peak_curvature_lookahead(cached, distance, CHAIN_CURVATURE_LOOKAHEAD_M)
         if kappa_ahead > 1e-4:
           v_curve = math.sqrt(A_LAT_COMFORT / kappa_ahead)
-          v_next = min(v_next, v_curve)
+          v_next = v_curve if v_next is None else min(v_next, v_curve)
       except Exception:
         pass
 
+    if v_next is None:
+      return None
     return float(min(v_current, v_next))
 
   def _update_hud(self, maneuver, distance: float, v_maneuver: float, CS) -> None:
@@ -288,13 +322,15 @@ class NavGuidedSlowdown:
     self.target_speed = float(v_maneuver)
     self.maneuver_kind = int(maneuver.kind)
 
-    in_turn_window = maneuver.kind == NavManeuverKind.TURN and TURN_DESIRE_MIN_M <= distance <= TURN_DESIRE_MAX_M
-    in_rb_window = (
-      maneuver.kind == NavManeuverKind.ROUNDABOUT
-      and ROUNDABOUT_DESIRE_MIN_M <= distance <= ROUNDABOUT_DESIRE_MAX_M
-    )
-    in_exit_window = maneuver.kind == NavManeuverKind.EXIT and EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
-    in_window = in_turn_window or in_rb_window or in_exit_window
+    if maneuver.kind == NavManeuverKind.TURN:
+      in_window = self._window_with_hysteresis(distance, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
+    elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
+      in_window = self._window_with_hysteresis(distance, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M)
+    elif maneuver.kind == NavManeuverKind.EXIT:
+      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, EXIT_LC_MAX_M)
+    else:
+      in_window = False
+      self._in_desire_window = False
 
     blinker_match = (
       (maneuver.side == NavManeuverSide.LEFT and CS.leftBlinker and not CS.rightBlinker) or
@@ -302,13 +338,13 @@ class NavGuidedSlowdown:
     )
     auto_mode = self.trigger_mode == NavGuidedTriggerMode.AUTO
 
-    # Match DesireHelper gates so HUD/chime only arm when Auto can actually fire
+    # Match DesireHelper / NavGuidedDesire gates (LaneTurnValue soft cap)
     if maneuver.kind == NavManeuverKind.TURN:
-      fire_speed_ok = CS.vEgo <= (25.0 * CV.MPH_TO_MS)
+      fire_speed_ok = self._turn_speed_ok(CS.vEgo)
     elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
-      fire_speed_ok = CS.vEgo <= (20.0 * CV.MPH_TO_MS)
+      fire_speed_ok = self._turn_speed_ok(CS.vEgo, roundabout=True)
     elif maneuver.kind == NavManeuverKind.EXIT:
-      fire_speed_ok = CS.vEgo >= (20.0 * CV.MPH_TO_MS)
+      fire_speed_ok = CS.vEgo >= EXIT_LC_MIN_SPEED
     else:
       fire_speed_ok = False
 
@@ -370,6 +406,7 @@ class NavGuidedSlowdown:
       self._frozen.reset()
       self._distance.reset()
       self._last_raw_tick_time = None
+      self._in_desire_window = False
 
     recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
     if recv <= 0.0:

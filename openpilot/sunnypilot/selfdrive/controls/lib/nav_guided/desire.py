@@ -69,6 +69,10 @@ EXIT_BEARING_COMPLETE_FRAC = 0.88
 # preLaneChange to see torque_applied before nav_lc_active drops.
 CONFIRM_HOLD_S = 0.6
 
+# GPS re-anchor bounce at the outer desire window edge: once inside, stay
+# in-window until distance exceeds d_max + this hysteresis (meters).
+WINDOW_HYSTERESIS_M = 4.0
+
 
 class NavGuidedDesire:
   """Suggests turn / lane-change intents from a fresh navInstruction (+ optional geometry)."""
@@ -92,6 +96,8 @@ class NavGuidedDesire:
     # Geometry hints for DesireHelper turn latch / completion
     self.exit_bearing_delta_rad = 0.0
     self.turn_complete = False
+    # Side of the turn that just completed (DesireHelper releases matching lane-turn)
+    self.completed_turn_direction = TurnDirection.none
     self.geometry_from_route = False
 
     self._suppressed = False  # latched cancel (opposite blinker / opposing steer)
@@ -104,6 +110,8 @@ class NavGuidedDesire:
     # Latch blinker/nudge confirmation so a brief steer press doesn't drop nav_lc
     self._confirm_latched = False
     self._confirm_hold_s = 0.0
+    # Outer-window hysteresis: once inside, tolerate small GPS re-anchors
+    self._in_desire_window = False
 
     self._frozen = FrozenDistanceTracker()
     self._distance = DeadReckonedDistance()
@@ -150,6 +158,7 @@ class NavGuidedDesire:
     self.auto_lane_change = False
     self.auto_turn = False
     self.turn_complete = False
+    self.completed_turn_direction = TurnDirection.none
     self.geometry_from_route = False
     self.chime_request = False
 
@@ -164,10 +173,20 @@ class NavGuidedDesire:
     self._exit_lc_done = False
     self._confirm_latched = False
     self._confirm_hold_s = 0.0
+    self._in_desire_window = False
     self._frozen.reset()
     self._distance.reset()
     self._last_raw_tick_time = None
     self._reset_pre_action()
+
+  def _window_with_hysteresis(self, distance: float, d_min: float, d_max: float) -> bool:
+    """Enter at d_max; once inside, stay until distance > d_max + WINDOW_HYSTERESIS_M."""
+    if self._in_desire_window:
+      in_window = d_min <= distance <= (d_max + WINDOW_HYSTERESIS_M)
+    else:
+      in_window = d_min <= distance <= d_max
+    self._in_desire_window = in_window
+    return in_window
 
   @property
   def exit_lc_done(self) -> bool:
@@ -339,8 +358,13 @@ class NavGuidedDesire:
     if maneuver.kind in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT) and geom.exit_bearing_delta_rad > 0.1:
       frac = turn_heading_rad / geom.exit_bearing_delta_rad
       self.turn_complete = frac >= EXIT_BEARING_COMPLETE_FRAC
+      if self.turn_complete:
+        self.completed_turn_direction = (
+          TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
+        )
     else:
       self.turn_complete = False
+      self.completed_turn_direction = TurnDirection.none
 
     if blocked or self.turn_complete:
       if self.turn_complete:
@@ -380,7 +404,7 @@ class NavGuidedDesire:
     # --- Intersection turns ---
     if maneuver.kind == NavManeuverKind.TURN:
       d_min, d_max = desire_distance_window(maneuver.kind, geom, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
-      in_window = d_min <= distance <= d_max
+      in_window = self._window_with_hysteresis(distance, d_min, d_max)
       speed_ok = self._turn_speed_ok(CS.vEgo)
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
@@ -399,7 +423,7 @@ class NavGuidedDesire:
       mtype = (maneuver.maneuver_type or "").strip().lower()
       if mtype in ("roundabout", "rotary"):
         d_max = min(d_max, 40.0)
-      in_window = d_min <= distance <= d_max
+      in_window = self._window_with_hysteresis(distance, d_min, d_max)
       speed_ok = self._turn_speed_ok(CS.vEgo, roundabout=True)
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
@@ -418,7 +442,7 @@ class NavGuidedDesire:
         self._prev_right_blinker = CS.rightBlinker
         return
 
-      in_window = EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
+      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, EXIT_LC_MAX_M)
       speed_ok = CS.vEgo >= EXIT_LC_MIN_SPEED
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
