@@ -99,6 +99,16 @@ class DesireHelper:
     if self.nav_guided.turn_direction != TurnDirection.none:
       # Nav turn overrides blinker lane-turn when both agree or nav is Auto
       self.lane_turn_direction = self.nav_guided.turn_direction
+    elif (
+      self.nav_guided.turn_complete and
+      self.nav_guided.completed_turn_direction != TurnDirection.none and
+      self.lane_turn_direction == self.nav_guided.completed_turn_direction
+    ):
+      # Exit-bearing complete: release blinker-held LaneTurnController desire so
+      # blinker-confirm doesn't over-hold on the 3.45 m-wheelbase R1S. Stock
+      # LaneTurnController behavior is unchanged when nav-guided is off / not
+      # guiding this turn; TURN_COOLDOWN still arms via turn_started below.
+      self.lane_turn_direction = TurnDirection.none
 
     self.turn_cooldown = max(0., self.turn_cooldown - DT_MDL)
     turn_signalled = self.lane_turn_direction != TurnDirection.none

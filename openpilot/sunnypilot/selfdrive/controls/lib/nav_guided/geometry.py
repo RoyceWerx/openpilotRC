@@ -20,7 +20,7 @@ import numpy as np
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.route import along_path, cumulative_distance, local_meters
+from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters, nearest_segment
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import NavManeuverKind
 
 # Minimum samples around the maneuver for a usable geometry fit
@@ -30,6 +30,10 @@ MIN_LOOK_SAMPLES = 3
 # Chord lengths (m) for heading-in / heading-out around the maneuver
 LOOK_BEHIND_M = 25.0
 LOOK_AHEAD_M = 25.0
+# Tight roundabouts (~30–40 m diameter): ±25 m chords span the island and
+# under-read curvature — use shorter chords for ROUNDABOUT kind only.
+ROUNDABOUT_LOOK_BEHIND_M = 12.0
+ROUNDABOUT_LOOK_AHEAD_M = 12.0
 # Window used for local curvature (Menger) samples around the maneuver
 CURVATURE_HALF_WINDOW_M = 40.0
 
@@ -49,7 +53,12 @@ TURN_SPEED_MAX = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MIN = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MAX = 55.0 * CV.MPH_TO_MS
 ROUNDABOUT_SPEED_MIN = 8.0 * CV.MPH_TO_MS
-ROUNDABOUT_SPEED_MAX = 18.0 * CV.MPH_TO_MS
+# Cap at 15 mph so a tight roundabout is never treated as a gentle curve
+ROUNDABOUT_SPEED_MAX = 15.0 * CV.MPH_TO_MS
+
+# Ego projection against cached ENU: local window around last match, full scan on jump
+EGO_SEARCH_HALF_M = 80.0
+EGO_JUMP_RESET_M = 150.0
 
 # Instruction-modifier fallbacks when geometry is unavailable
 FALLBACK_TURN_SPEED = {
@@ -208,12 +217,18 @@ class RoutePolylineCache:
 
   def __init__(self):
     self._cached: CachedRoutePolyline | None = None
+    self._last_segment: int = 0
+    # Cumulative arc length (m) of the latest ego projection on this cache.
+    # None until analyze_route_geometry projects ego onto the current fingerprint.
+    self._last_along_m: float | None = None
     self.hits = 0
     self.misses = 0
     self.builds = 0
 
   def reset(self) -> None:
     self._cached = None
+    self._last_segment = 0
+    self._last_along_m = None
     self.hits = 0
     self.misses = 0
     self.builds = 0
@@ -221,6 +236,25 @@ class RoutePolylineCache:
   @property
   def cached(self) -> CachedRoutePolyline | None:
     return self._cached
+
+  @property
+  def last_segment(self) -> int:
+    return self._last_segment
+
+  @property
+  def last_along_m(self) -> float | None:
+    return self._last_along_m
+
+  def set_last_segment(self, segment: int) -> None:
+    self._last_segment = max(0, int(segment))
+
+  def set_last_along_m(self, along_m: float) -> None:
+    self._last_along_m = float(along_m)
+
+  def set_ego_projection(self, segment: int, along_m: float) -> None:
+    """Record the latest ego segment index + cumulative along-path meters."""
+    self.set_last_segment(segment)
+    self.set_last_along_m(along_m)
 
   def get_or_build(self, coords: np.ndarray | None,
                    recv_time: float = 0.0) -> CachedRoutePolyline | None:
@@ -242,6 +276,8 @@ class RoutePolylineCache:
     if built is None:
       return None
     self._cached = built
+    self._last_segment = 0
+    self._last_along_m = None
     self.builds += 1
     return self._cached
 
@@ -252,6 +288,67 @@ def _local_at_distance(cached: CachedRoutePolyline, target_m: float) -> np.ndarr
   east = float(np.interp(target_m, cached.distances, cached.local_enu[:, 0]))
   north = float(np.interp(target_m, cached.distances, cached.local_enu[:, 1]))
   return np.array([east, north], dtype=np.float64)
+
+
+def _along_path_enu(local_enu: np.ndarray, distances: np.ndarray, point_enu: np.ndarray,
+                    *, seg_lo: int = 0, seg_hi: int | None = None) -> tuple[float, float, int]:
+  """Project a local-ENU ego point onto the polyline — parity with along_path().
+
+  Returns (along_m, lateral_m, segment_index). `seg_lo`/`seg_hi` limit the
+  segment search (hi exclusive); None hi → end of polyline.
+  """
+  n_seg = int(local_enu.shape[0]) - 1
+  if n_seg < 1:
+    return 0.0, float("inf"), 0
+  lo = int(np.clip(seg_lo, 0, n_seg - 1))
+  hi = n_seg if seg_hi is None else int(np.clip(seg_hi, lo + 1, n_seg))
+  starts = local_enu[lo:hi]
+  ends = local_enu[lo + 1:hi + 1]
+  seg_local, _, lateral = nearest_segment(starts, ends, point_enu)
+  segment = lo + int(seg_local)
+  # Match along_path: arc to segment start + planar distance to the ego point
+  along = float(distances[segment] + np.linalg.norm(point_enu - local_enu[segment]))
+  return along, float(lateral), segment
+
+
+def project_ego_along_cached(cached: CachedRoutePolyline, ego_lon: float, ego_lat: float,
+                             last_segment: int = 0,
+                             *, force_full: bool = False) -> tuple[float, float, int]:
+  """Project ego (lon, lat) into cached ENU and find along/lateral distance.
+
+  Uses a local-window search around `last_segment` (falling back to a
+  vectorized full-ENU scan on cache build/reset or a large jump).
+  """
+  ego_enu = local_meters(np.array([ego_lon, ego_lat], dtype=np.float64),
+                         cached.coords_ll[0]).reshape(2)
+  n_seg = int(cached.local_enu.shape[0]) - 1
+  if n_seg < 1:
+    return 0.0, float("inf"), 0
+
+  def full_scan() -> tuple[float, float, int]:
+    return _along_path_enu(cached.local_enu, cached.distances, ego_enu)
+
+  if force_full or last_segment < 0:
+    return full_scan()
+
+  last = int(np.clip(last_segment, 0, n_seg - 1))
+  center_m = float(cached.distances[last])
+  # Segments whose start distance falls inside the local window
+  starts_m = cached.distances[:-1]
+  near = np.flatnonzero(
+    (starts_m >= center_m - EGO_SEARCH_HALF_M) & (starts_m <= center_m + EGO_SEARCH_HALF_M)
+  )
+  if len(near) < 1:
+    return full_scan()
+
+  lo, hi = int(near[0]), int(near[-1]) + 1
+  along, lateral, segment = _along_path_enu(
+    cached.local_enu, cached.distances, ego_enu, seg_lo=lo, seg_hi=hi,
+  )
+  # Large along-path jump vs last match → re-scan the full polyline
+  if abs(along - center_m) > EGO_JUMP_RESET_M:
+    return full_scan()
+  return along, lateral, segment
 
 
 def _peak_curvature_near(cached: CachedRoutePolyline, center_m: float,
@@ -282,13 +379,16 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
                            maneuver_distance: float,
                            *,
                            maneuver_modifier: str | None = None,
+                           kind: NavManeuverKind | None = None,
                            cache: RoutePolylineCache | None = None,
                            recv_time: float = 0.0) -> RouteGeometry:
   """Compute turn angle / curvature at the maneuver point along navRoute.
 
   `route_coords` is (N, 2) of (longitude, latitude) as published by navd.
   When `cache` is provided, the polyline is projected once per fingerprint and
-  subsequent 20 Hz calls reuse ENU / bearings / curvatures.
+  subsequent 20 Hz calls reuse ENU / bearings / curvatures. Ego is projected
+  into the cached ENU frame with a local-window segment search (full scan on
+  cache build / reset / large jump) — no per-frame lat/lon re-projection.
   """
   del maneuver_modifier  # reserved for future bias; side comes from the maneuver
   empty = RouteGeometry(False, 0.0, 0.0, 0.0, 0.0, False, 0.0)
@@ -298,17 +398,26 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
     return empty
 
   cached: CachedRoutePolyline | None = None
+  force_full = False
   if cache is not None:
+    prev = cache.cached
     cached = cache.get_or_build(route_coords, recv_time)
+    # Full ENU scan on first build or fingerprint change
+    force_full = prev is None or (cached is not None and prev is not cached)
   else:
     cached = build_route_cache(route_coords, recv_time)
+    force_full = True
 
   if cached is None:
     return empty
 
-  route = cached.coords_ll
   try:
-    along_m, lateral_m = along_path(route, (ego_lon, ego_lat))
+    last_seg = cache.last_segment if cache is not None else 0
+    along_m, lateral_m, seg_idx = project_ego_along_cached(
+      cached, ego_lon, ego_lat, last_seg, force_full=force_full,
+    )
+    if cache is not None:
+      cache.set_ego_projection(seg_idx, along_m)
   except Exception:
     return empty
   if lateral_m > 40.0:
@@ -319,19 +428,23 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
   if maneuver_along > distances[-1] + 5.0:
     return empty
 
+  # Shorter chords for roundabouts so ±25 m arms don't span the island
+  look_behind = ROUNDABOUT_LOOK_BEHIND_M if kind == NavManeuverKind.ROUNDABOUT else LOOK_BEHIND_M
+  look_ahead = ROUNDABOUT_LOOK_AHEAD_M if kind == NavManeuverKind.ROUNDABOUT else LOOK_AHEAD_M
+
   # Peak curvature + apex offset (R1S: sample slightly toward the apex)
   kappa, peak_along = _peak_curvature_near(cached, maneuver_along)
   # Provisional angle from behind/ahead of the nominal maneuver for apex decision
-  behind0 = _local_at_distance(cached, maneuver_along - LOOK_BEHIND_M)
+  behind0 = _local_at_distance(cached, maneuver_along - look_behind)
   at0 = _local_at_distance(cached, maneuver_along)
-  ahead0 = _local_at_distance(cached, maneuver_along + LOOK_AHEAD_M)
+  ahead0 = _local_at_distance(cached, maneuver_along + look_ahead)
   provisional_angle = abs(_angle_diff_deg(_bearing_deg(at0, ahead0), _bearing_deg(behind0, at0)))
   apex = _apex_offset(provisional_angle, maneuver_along, peak_along)
   sample_along = maneuver_along + apex
 
-  behind = _local_at_distance(cached, sample_along - LOOK_BEHIND_M)
+  behind = _local_at_distance(cached, sample_along - look_behind)
   at = _local_at_distance(cached, sample_along)
-  ahead = _local_at_distance(cached, sample_along + LOOK_AHEAD_M)
+  ahead = _local_at_distance(cached, sample_along + look_ahead)
 
   bearing_in = _bearing_deg(behind, at)
   bearing_out = _bearing_deg(at, ahead)
@@ -497,6 +610,7 @@ def resolve_geometry_from_sm(sm, distance: float, kind: NavManeuverKind,
   geom = analyze_route_geometry(
     route, ego_lon, ego_lat, distance,
     maneuver_modifier=maneuver_modifier,
+    kind=kind,
     cache=cache,
     recv_time=route_recv,
   )

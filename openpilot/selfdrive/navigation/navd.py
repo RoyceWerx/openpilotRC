@@ -53,11 +53,18 @@ def banner_lanes(banner) -> list[dict]:
   return lanes
 
 
+def select_banner(banners, distance_to_maneuver):
+  """The banner to show now: the last one still ahead of the ego, else the first."""
+  if not banners:
+    return None
+  return next((b for b in reversed(banners) if distance_to_maneuver < b['distanceAlongGeometry']), banners[0])
+
+
 def set_banner(instruction, banners, distance_to_maneuver):
   """Fill the banner fields from the banner to show now: the last one still ahead of the ego, else the first."""
-  if not banners:
+  banner = select_banner(banners, distance_to_maneuver)
+  if banner is None:
     return
-  banner = next((b for b in reversed(banners) if distance_to_maneuver < b['distanceAlongGeometry']), banners[0])
   instruction.showFull = distance_to_maneuver < banner['distanceAlongGeometry']
   primary = banner['primary']
   instruction.maneuverPrimaryText = primary.get('text') or ''
@@ -66,6 +73,41 @@ def set_banner(instruction, banners, distance_to_maneuver):
   if banner.get('secondary') is not None:
     instruction.maneuverSecondaryText = banner['secondary']['text']
   instruction.lanes = banner_lanes(banner)
+
+
+def upcoming_maneuvers(route, step_idx, along_geometry, distance_to_maneuver):
+  """Build navInstruction.allManeuvers from route steps (absolute remaining distances).
+
+  Mirrors stock comma navd: each step with bannerInstructions contributes a
+  {distance, type, modifier} entry so callers can look ahead to chained
+  off-ramp → turn/roundabout envelopes.
+  """
+  if route is None or step_idx is None:
+    return []
+  maneuvers = []
+  for i, step_i in enumerate(route):
+    banners = step_i.get('bannerInstructions') or []
+    if not banners:
+      continue
+    if i < step_idx:
+      distance = -sum(route[j]['distance'] for j in range(i + 1, step_idx)) - along_geometry
+    elif i == step_idx:
+      distance = distance_to_maneuver
+    else:
+      distance = distance_to_maneuver + sum(route[j]['distance'] for j in range(step_idx + 1, i + 1))
+    banner = select_banner(banners, distance)
+    if banner is None:
+      continue
+    primary = banner.get('primary') or {}
+    mtype = primary.get('type') or ''
+    if not mtype:
+      continue
+    maneuvers.append({
+      'distance': float(distance),
+      'type': mtype,
+      'modifier': primary.get('modifier') or '',
+    })
+  return maneuvers
 
 
 class RouteEngine:
@@ -206,6 +248,11 @@ class RouteEngine:
     # Current instruction
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
     set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry)
+
+    # Upcoming maneuvers (incl. current) for chained off-ramp → turn/roundabout
+    msg.navInstruction.allManeuvers = upcoming_maneuvers(
+      self.route, self.step_idx, along_geometry, distance_to_maneuver_along_geometry,
+    )
 
     # Total remaining distance and time: the rest of this step, then every step after it
     remaining = 1.0 - along_geometry / max(step['distance'], 1)

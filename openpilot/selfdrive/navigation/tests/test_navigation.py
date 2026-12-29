@@ -19,7 +19,10 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.navigation import navd
 from openpilot.selfdrive.navigation.mapsd import MapsD
-from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, banner_lanes, lane_direction, set_banner
+from openpilot.selfdrive.navigation.navd import (
+  REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine,
+  banner_lanes, lane_direction, set_banner, upcoming_maneuvers,
+)
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
 from openpilot.selfdrive.navigation.route import RouteTracker
@@ -296,12 +299,40 @@ class TestRouteEngine(unittest.TestCase):
     self.assertTrue(message.valid)
     instruction = message.navInstruction.to_dict()
     self.assertEqual((instruction['maneuverPrimaryText'], instruction['maneuverModifier'], instruction['timeRemaining']), ('Turn right', 'right', 20))
+    # allManeuvers populated from route step banners (current turn ahead)
+    self.assertGreaterEqual(len(instruction.get('allManeuvers') or []), 1)
+    self.assertEqual(instruction['allManeuvers'][0]['type'], 'turn')
+    self.assertEqual(instruction['allManeuvers'][0]['modifier'], 'right')
     self.engine.last_position = (0.0007, 0)  # on the step's second segment
     self.engine.send_instruction()
     self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.timeRemaining, 13, delta=0.05)
     self.engine.last_position = (0.001, 0)  # at the maneuver
     self.engine.send_instruction()
     self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 0, delta=0.01)
+
+  def test_all_maneuvers_chained_exit_then_turn(self):
+    """Upcoming steps with banners fill allManeuvers for chained off-ramp → turn."""
+    distance = 111.195
+    self.response = mapbox_response([
+      {'geometry': {'coordinates': [[0, 0], [0.001, 0]]}, 'distance': distance, 'duration': 10,
+       'bannerInstructions': [{'distanceAlongGeometry': 100, 'primary': {'text': 'Exit', 'type': 'off ramp', 'modifier': 'right'}}]},
+      {'geometry': {'coordinates': [[0.001, 0], [0.0015, 0]]}, 'distance': 70.0, 'duration': 8,
+       'bannerInstructions': [{'distanceAlongGeometry': 70, 'primary': {'text': 'Turn right', 'type': 'turn', 'modifier': 'right'}}]},
+      {'geometry': {'coordinates': [[0.0015, 0], [0.002, 0]]}, 'distance': distance, 'duration': 10,
+       'bannerInstructions': []},
+    ])
+    self.load_route()
+    self.engine.send_instruction()
+    maneuvers = list(self.last_message('navInstruction').navInstruction.allManeuvers)
+    self.assertEqual(len(maneuvers), 2)
+    self.assertEqual((maneuvers[0].type, maneuvers[0].modifier), ('off ramp', 'right'))
+    self.assertEqual((maneuvers[1].type, maneuvers[1].modifier), ('turn', 'right'))
+    # Follow-up turn absolute distance ≈ current + next step length
+    self.assertAlmostEqual(maneuvers[1].distance - maneuvers[0].distance, 70.0, delta=0.5)
+    # Helper unit: same shape as navd output
+    built = upcoming_maneuvers(self.engine.route, 0, 0.0, distance)
+    self.assertEqual(len(built), 2)
+    self.assertEqual(built[0]['type'], 'off ramp')
 
   def test_banner_selection(self):
     banners = [{'distanceAlongGeometry': 100, 'primary': {'text': 'Turn right', 'type': 'turn', 'modifier': 'right'}},

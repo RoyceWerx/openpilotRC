@@ -21,6 +21,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   RoutePolylineCache,
   analyze_route_geometry,
   fallback_geometry,
+  project_ego_along_cached,
   resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
@@ -53,6 +54,7 @@ __all__ = [
   "nav_guided_slowdown_cue",
   "next_chained_maneuver",
   "parse_nav_maneuver",
+  "project_ego_along_cached",
   "resolve_geometry_from_sm",
   "slowdown_start_distance",
   "target_speed_from_geometry",
