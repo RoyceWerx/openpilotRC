@@ -28,6 +28,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
   slowdown_start_distance,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import (
+  PRE_ACTION_S,
+  PreActionCountdown,
+)
 
 __all__ = [
   "CachedRoutePolyline",
@@ -38,6 +42,8 @@ __all__ = [
   "NavGuidedTriggerMode",
   "NavManeuverKind",
   "NavManeuverSide",
+  "PRE_ACTION_S",
+  "PreActionCountdown",
   "RouteGeometry",
   "RoutePolylineCache",
   "analyze_route_geometry",

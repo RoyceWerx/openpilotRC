@@ -53,13 +53,23 @@ OPVIEW_FIELDS: dict[str, dict] = {
   },
   "narrowRoadCameraState": {"sensor": True},
   "extrinsicsCalibration": {"rpyCalib": True, "wideFromDeviceEuler": True, "calStatus": True, "calPerc": True, "height": True},
-  "longitudinalPlanSP": {"speedLimit": {
-    "resolver": {
-      "speedLimit": True, "speedLimitLast": True, "speedLimitOffset": True, "speedLimitValid": True,
-      "speedLimitLastValid": True, "speedLimitFinalLast": True, "source": True,
+  "longitudinalPlanSP": {
+    "speedLimit": {
+      "resolver": {
+        "speedLimit": True, "speedLimitLast": True, "speedLimitOffset": True, "speedLimitValid": True,
+        "speedLimitLastValid": True, "speedLimitFinalLast": True, "source": True,
+      },
+      "assist": {"state": True},
     },
-    "assist": {"state": True},
-  }},
+    # Nav-guided telemetry for RiView (older APKs ignore unknown JSON keys cleanly)
+    "navGuided": {
+      "enabled": True, "active": True, "vTarget": True, "aTarget": True,
+      "awaitingConfirm": True, "aboutToFire": True,
+      "maneuverDirection": True, "maneuverDistance": True, "targetSpeed": True,
+      "preActionS": True, "turnAngleDeg": True, "maneuverKind": True, "geometryValid": True,
+    },
+    "longitudinalPlanSource": True,
+  },
   "liveMapDataSP": {"speedLimitAheadValid": True, "speedLimitAhead": True, "speedLimitAheadDistance": True, "roadName": True},
   "carControl": {"latActive": True, "longActive": True, "actuators": {"accel": True, "steeringAngleDeg": True}},
   "carOutput": {"actuatorsOutput": {"torque": True, "torqueOutputCan": True}},

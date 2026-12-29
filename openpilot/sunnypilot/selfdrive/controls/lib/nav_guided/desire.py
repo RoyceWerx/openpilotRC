@@ -34,6 +34,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   nav_instruction_fresh,
   parse_nav_maneuver,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import PreActionCountdown
 
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 LaneChangeDirection = log.LaneChangeDirection
@@ -105,6 +106,12 @@ class NavGuidedDesire:
     # Wall-time dt between raw navd ticks for the frozen-distance guard
     self._last_raw_tick_time: float | None = None
 
+    # Auto-mode pre-action countdown (blinker-confirm stays instant)
+    self._pre_action = PreActionCountdown()
+    self.pre_action_s = 0.0
+    self.pre_action_active = False
+    self.chime_request = False
+
   @property
   def estimated_distance(self) -> float | None:
     """Latest dead-reckoned maneuverDistance, or None before the first tick."""
@@ -139,6 +146,13 @@ class NavGuidedDesire:
     self.auto_turn = False
     self.turn_complete = False
     self.geometry_from_route = False
+    self.chime_request = False
+
+  def _reset_pre_action(self) -> None:
+    self._pre_action.reset()
+    self.pre_action_s = 0.0
+    self.pre_action_active = False
+    self.chime_request = False
 
   def _reset_maneuver_state(self) -> None:
     self._suppressed = False
@@ -148,6 +162,7 @@ class NavGuidedDesire:
     self._frozen.reset()
     self._distance.reset()
     self._last_raw_tick_time = None
+    self._reset_pre_action()
 
   @property
   def exit_lc_done(self) -> bool:
@@ -288,10 +303,14 @@ class NavGuidedDesire:
       self._suppressed = True
       self._confirm_latched = False
       self._confirm_hold_s = 0.0
+      self._reset_pre_action()
 
     # Brake cancels this frame's desire (incl. active Auto) but does NOT latch —
     # a subsequent matching blinker rising edge / still-on blinker can re-arm.
+    # Instant driver override also clears the Auto pre-action countdown.
     brake_blocks = bool(CS.brakePressed)
+    if brake_blocks:
+      self._reset_pre_action()
     blocked = self._suppressed or brake_blocks
 
     # Prefer live navRoute geometry (from modeld cache) so exit-bearing completion
@@ -308,6 +327,8 @@ class NavGuidedDesire:
       self.turn_complete = False
 
     if blocked or self.turn_complete:
+      if self.turn_complete:
+        self._reset_pre_action()
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
@@ -327,6 +348,19 @@ class NavGuidedDesire:
 
     confirmed = blinker_ok or nudge_ok or self._confirm_latched
 
+    def _auto_may_fire() -> bool:
+      """Blinker-confirm / nudge: fire now. Auto alone: wait out the pre-action countdown."""
+      if confirmed:
+        self._reset_pre_action()
+        return True
+      if not auto_mode:
+        return False
+      fired = self._pre_action.update(True, DT_MDL)
+      self.pre_action_s = float(self._pre_action.remaining_s)
+      self.pre_action_active = bool(self._pre_action.active)
+      self.chime_request = bool(self._pre_action.chime_edge)
+      return fired
+
     # --- Intersection turns ---
     if maneuver.kind == NavManeuverKind.TURN:
       d_min, d_max = desire_distance_window(maneuver.kind, geom, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
@@ -336,15 +370,19 @@ class NavGuidedDesire:
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
       if in_window and speed_ok and not blindspot and not edge:
         if auto_mode or confirmed:
-          self.turn_direction = (
-            TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
-          )
-          self.auto_turn = auto_mode and not confirmed
+          if _auto_may_fire():
+            self.turn_direction = (
+              TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
+            )
+            self.auto_turn = auto_mode and not confirmed
+      else:
+        self._reset_pre_action()
 
     # --- Highway exit / fork lane changes ---
     elif maneuver.kind == NavManeuverKind.EXIT:
       if self._exit_lc_done:
         # One nav exit LC per maneuver — never chain toward the shoulder
+        self._reset_pre_action()
         self._prev_left_blinker = CS.leftBlinker
         self._prev_right_blinker = CS.rightBlinker
         return
@@ -355,11 +393,16 @@ class NavGuidedDesire:
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
       if in_window and speed_ok and not blindspot and not edge:
         if auto_mode or confirmed:
-          self.lane_change_direction = (
-            LaneChangeDirection.left if maneuver.side == NavManeuverSide.LEFT else LaneChangeDirection.right
-          )
-          # Auto mode may bypass ALC nudge/delay; blinker-confirm must use ALC
-          self.auto_lane_change = auto_mode
+          if _auto_may_fire():
+            self.lane_change_direction = (
+              LaneChangeDirection.left if maneuver.side == NavManeuverSide.LEFT else LaneChangeDirection.right
+            )
+            # Auto mode may bypass ALC nudge/delay; blinker-confirm must use ALC
+            self.auto_lane_change = auto_mode
+      else:
+        self._reset_pre_action()
+    else:
+      self._reset_pre_action()
 
     self._prev_left_blinker = CS.leftBlinker
     self._prev_right_blinker = CS.rightBlinker

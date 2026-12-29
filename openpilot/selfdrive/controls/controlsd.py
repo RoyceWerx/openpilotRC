@@ -28,7 +28,9 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_offtrack import offtrack_curvature
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_gain import LaneTurnGain, plan_curvature
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_gain import (
+  LaneTurnGain, plan_curvature, offtrack_gain_scale,
+)
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -50,7 +52,8 @@ class Controls(ControlsExt):
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
-                                   'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
+                                   'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'longitudinalPlanSP',
+                                   'lateralManeuverPlan', 'carState', 'carOutput',
                                    'driverMonitoringState', 'onroadEvents', 'driverAssistance', 'modelDataV2SP'] + self.sm_services_ext,
                                   poll='selfdriveState')
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
@@ -173,9 +176,19 @@ class Controls(ControlsExt):
     if CC.latActive:
       lane_turn_direction = self.sm['modelDataV2SP'].laneTurnDirection if self.sm.alive['modelDataV2SP'] else None
       plan_k = plan_curvature(list(model_v2.orientationRate.t), list(model_v2.orientationRate.z), list(model_v2.velocity.x))
+      # Angle-aware turn shaping when nav-guided has live route geometry; else stock EVPilot
+      turn_angle_deg = None
+      offtrack_scale = 1.0
+      if self.sm.valid.get('longitudinalPlanSP', False):
+        ng = self.sm['longitudinalPlanSP'].navGuided
+        if ng.enabled and ng.geometryValid and ng.turnAngleDeg > 0.0:
+          turn_angle_deg = float(ng.turnAngleDeg)
+          offtrack_scale = offtrack_gain_scale(turn_angle_deg)
       new_desired_curvature = self.lane_turn_gain.update(new_desired_curvature, CS.vEgo, lane_turn_direction,
-                                                         not self.sm.valid['lateralManeuverPlan'], plan_k)
-      new_desired_curvature = offtrack_curvature(new_desired_curvature, self.CP.wheelbase, self.offtrack_gain)
+                                                         not self.sm.valid['lateralManeuverPlan'], plan_k,
+                                                         turn_angle_deg=turn_angle_deg)
+      new_desired_curvature = offtrack_curvature(new_desired_curvature, self.CP.wheelbase,
+                                                 self.offtrack_gain * offtrack_scale)
     else:
       self.lane_turn_gain.reset()
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)

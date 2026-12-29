@@ -41,6 +41,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   nav_instruction_fresh,
   parse_nav_maneuver,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import PreActionCountdown
 
 # Reference start distances (used as floors/ceilings around the speed-dependent plan)
 TURN_SLOWDOWN_START_M = 160.0
@@ -146,10 +147,14 @@ class NavGuidedSlowdown:
     self.target_speed = 0.0
     self.geometry_turn_angle_deg = 0.0
     self.geometry_from_route = False
+    self.pre_action_s = 0.0
+    self.maneuver_kind = 0  # NavManeuverKind int
+    self.chime_request = False
 
     self._frozen = FrozenDistanceTracker()
     self._distance = DeadReckonedDistance()
     self._route_cache = RoutePolylineCache()
+    self._pre_action = PreActionCountdown()
     self._maneuver_key = None
     self._last_raw_tick_time: float | None = None
 
@@ -172,12 +177,17 @@ class NavGuidedSlowdown:
     self.target_speed = 0.0
     self.geometry_turn_angle_deg = 0.0
     self.geometry_from_route = False
+    self.pre_action_s = 0.0
+    self.maneuver_kind = 0
+    self.chime_request = False
+    self._pre_action.reset()
 
   def _reset_tracking(self) -> None:
     self._frozen.reset()
     self._distance.reset()
     self._last_raw_tick_time = None
     self._maneuver_key = None
+    self._pre_action.reset()
 
   def _reset_output(self) -> None:
     self.v_target = V_CRUISE_UNSET
@@ -231,6 +241,7 @@ class NavGuidedSlowdown:
     self.maneuver_direction = maneuver_direction_int(maneuver.side)
     self.maneuver_distance = float(distance)
     self.target_speed = float(v_maneuver)
+    self.maneuver_kind = int(maneuver.kind)
 
     in_turn_window = maneuver.kind == NavManeuverKind.TURN and TURN_DESIRE_MIN_M <= distance <= TURN_DESIRE_MAX_M
     in_exit_window = maneuver.kind == NavManeuverKind.EXIT and EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
@@ -242,8 +253,28 @@ class NavGuidedSlowdown:
     )
     auto_mode = self.trigger_mode == NavGuidedTriggerMode.AUTO
 
-    self.awaiting_confirm = bool(self.is_enabled and in_window and not auto_mode and not blinker_match)
-    self.about_to_fire = bool(self.is_enabled and in_window and auto_mode and not CS.brakePressed)
+    # Match DesireHelper gates so HUD/chime only arm when Auto can actually fire
+    if maneuver.kind == NavManeuverKind.TURN:
+      fire_speed_ok = CS.vEgo <= (25.0 * CV.MPH_TO_MS)
+    elif maneuver.kind == NavManeuverKind.EXIT:
+      fire_speed_ok = CS.vEgo >= (20.0 * CV.MPH_TO_MS)
+    else:
+      fire_speed_ok = False
+
+    self.awaiting_confirm = bool(
+      self.is_enabled and in_window and fire_speed_ok and not auto_mode and not blinker_match
+    )
+
+    # Auto pre-action: countdown while in window, speed OK, no blinker yet, no brake override
+    should_count = bool(
+      self.is_enabled and in_window and fire_speed_ok and auto_mode
+      and not blinker_match and not CS.brakePressed
+    )
+    self._pre_action.update(should_count, DT_MDL)
+    self.chime_request = bool(self._pre_action.chime_edge)
+    self.pre_action_s = float(self._pre_action.remaining_s) if self._pre_action.active else 0.0
+    # aboutToFire covers the whole countdown (and stays True once ready until blinker/window ends)
+    self.about_to_fire = bool(should_count and (self._pre_action.active or self._pre_action.ready))
 
   def update(self, sm: messaging.SubMaster, long_enabled: bool, long_override: bool,
              v_ego: float, a_ego: float, v_cruise: float, now: float | None = None) -> None:

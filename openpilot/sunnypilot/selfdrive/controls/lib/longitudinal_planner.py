@@ -126,6 +126,10 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.longitudinalPlanSource = self.source
     longitudinalPlanSP.vTarget = float(self.output_v_target)
     longitudinalPlanSP.aTarget = float(self.output_a_target)
+
+    # Soft non-startling chime when Auto pre-action countdown starts (before events freeze)
+    if self.nav_guided.chime_request:
+      self.events_sp.add(custom.OnroadEventSP.EventName.navGuidedPreAction)
     longitudinalPlanSP.events = self.events_sp.to_msg()
 
     # Smart Cruise Control
@@ -147,7 +151,7 @@ class LongitudinalPlannerSP:
     sccMap.enabled = self.scc.map.is_enabled
     sccMap.active = self.scc.map.is_active
 
-    # Nav-guided slowdown + HUD cues
+    # Nav-guided slowdown + HUD cues (+ RiView telemetry; unknown keys ignored by older APKs)
     navGuided = longitudinalPlanSP.navGuided
     navGuided.enabled = self.nav_guided.is_enabled
     navGuided.active = self.nav_guided.is_active
@@ -158,6 +162,10 @@ class LongitudinalPlannerSP:
     navGuided.maneuverDirection = int(self.nav_guided.maneuver_direction)
     navGuided.maneuverDistance = float(self.nav_guided.maneuver_distance)
     navGuided.targetSpeed = float(self.nav_guided.target_speed)
+    navGuided.preActionS = float(self.nav_guided.pre_action_s)
+    navGuided.turnAngleDeg = float(self.nav_guided.geometry_turn_angle_deg)
+    navGuided.maneuverKind = int(self.nav_guided.maneuver_kind)
+    navGuided.geometryValid = bool(self.nav_guided.geometry_from_route)
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit

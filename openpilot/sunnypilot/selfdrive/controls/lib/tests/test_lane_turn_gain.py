@@ -7,16 +7,18 @@ from openpilot.cereal import log
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_gain import (
   LaneTurnGain, TurnDirection, TURN_PLAN_LEAD, TURN_PLAN_MAX_CURVATURE, TURN_PLAN_SPEED_BP, plan_curvature,
   TURN_RIGHT_MAX_RATIO, TURN_RIGHT_MIN_CAP, TURN_EXIT_RATE,
+  TURN_RIGHT_RATIO_TIGHT, TURN_RIGHT_RATIO_GENTLE,
+  right_turn_cap_ratio, offtrack_gain_scale,
 )
 
 LEFT, RIGHT, NONE = TurnDirection.turnLeft, TurnDirection.turnRight, TurnDirection.none
 FULL_BLEND_FRAMES = 60  # > 0.5 s at 100 Hz
 
 
-def settle(g, k, v, direction, active=True, frames=FULL_BLEND_FRAMES, plan_k=None):
+def settle(g, k, v, direction, active=True, frames=FULL_BLEND_FRAMES, plan_k=None, turn_angle_deg=None):
   out = None
   for _ in range(frames):
-    out = g.update(k, v, direction, active, plan_k)
+    out = g.update(k, v, direction, active, plan_k, turn_angle_deg=turn_angle_deg)
   return out
 
 
@@ -139,6 +141,41 @@ class TestLaneTurnPlanFollow(unittest.TestCase):
     self.assertGreater(out, 0.02 + 0.0004 * 149 + 0.005)
     self.assertEqual(g.exit, 0.0)
     self.assertGreater(TURN_EXIT_RATE, 0.0)
+
+  def test_right_turn_cap_ratio_fail_safe(self):
+    # Missing / stale geometry → stock EVPilot ratio
+    self.assertEqual(right_turn_cap_ratio(None), TURN_RIGHT_MAX_RATIO)
+    self.assertEqual(right_turn_cap_ratio(0.0), TURN_RIGHT_MAX_RATIO)
+    self.assertEqual(right_turn_cap_ratio(float("nan")), TURN_RIGHT_MAX_RATIO)
+
+  def test_right_turn_cap_ratio_scales_by_angle(self):
+    self.assertEqual(right_turn_cap_ratio(90.0), TURN_RIGHT_RATIO_TIGHT)
+    self.assertEqual(right_turn_cap_ratio(80.0), TURN_RIGHT_RATIO_TIGHT)
+    self.assertEqual(right_turn_cap_ratio(40.0), TURN_RIGHT_RATIO_GENTLE)
+    mid = right_turn_cap_ratio(62.5)
+    self.assertAlmostEqual(mid, TURN_RIGHT_MAX_RATIO, places=4)
+    # Smooth: tighter angle → smaller (more curb-protective) ratio
+    self.assertLess(right_turn_cap_ratio(85.0), right_turn_cap_ratio(55.0))
+
+  def test_angle_aware_right_turn_cap_applied(self):
+    action = 0.071
+    plan = 0.14
+    # without angle → stock EVPilot
+    stock = settle(LaneTurnGain(), action, 3.5, RIGHT, frames=300, plan_k=plan)
+    self.assertAlmostEqual(stock, TURN_RIGHT_MAX_RATIO * action, places=4)
+    # Tight urban ≥80°: tighter curb cap
+    urban = settle(LaneTurnGain(), action, 3.5, RIGHT, frames=300, plan_k=plan, turn_angle_deg=90.0)
+    self.assertAlmostEqual(urban, TURN_RIGHT_RATIO_TIGHT * action, places=4)
+    self.assertLess(urban, stock)
+    # Sweeping rural: looser cap so exit doesn't swing wide from under-following
+    rural = settle(LaneTurnGain(), action, 3.5, RIGHT, frames=300, plan_k=plan, turn_angle_deg=40.0)
+    self.assertAlmostEqual(rural, min(plan, TURN_RIGHT_RATIO_GENTLE * action), places=4)
+    self.assertGreater(rural, stock - 1e-6)
+
+  def test_offtrack_gain_scale(self):
+    self.assertEqual(offtrack_gain_scale(None), 1.0)
+    self.assertGreater(offtrack_gain_scale(90.0), 1.0)
+    self.assertLess(offtrack_gain_scale(35.0), 1.0)
 
 
 if __name__ == "__main__":

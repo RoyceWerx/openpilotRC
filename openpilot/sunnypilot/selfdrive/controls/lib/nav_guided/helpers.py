@@ -200,3 +200,15 @@ def nav_guided_slowdown_cue(maneuver_type: str | None, target_speed_ms: float, *
       return f"Slowing for {kind} · {int(round(target_speed_ms * CV.MS_TO_KPH))} km/h"
     return f"Slowing for {kind} · {int(round(target_speed_ms * CV.MS_TO_MPH))} mph"
   return f"Slowing for {kind}"
+
+
+def nav_guided_pre_action_cue(maneuver_direction: int, pre_action_s: float, *,
+                              maneuver_kind: int = 1) -> str:
+  """Directional Auto pre-action cue (e.g. '→ turn right in 1.7s')."""
+  side = 'left' if maneuver_direction < 0 else 'right' if maneuver_direction > 0 else ''
+  kind = 'exit' if maneuver_kind == int(NavManeuverKind.EXIT) else 'turn'
+  if pre_action_s > 0.05:
+    arrow = '←' if maneuver_direction < 0 else '→' if maneuver_direction > 0 else ''
+    label = f'{kind} {side}'.strip() if side else kind
+    return f'{arrow} {label} in {pre_action_s:.1f}s'.strip()
+  return f'Auto {kind} ready' if not side else f'Auto {kind} {side}'

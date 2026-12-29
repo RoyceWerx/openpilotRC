@@ -9,7 +9,10 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import nav_guided_slowdown_cue
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  nav_guided_pre_action_cue,
+  nav_guided_slowdown_cue,
+)
 from openpilot.system.ui.lib.application import FontWeight, TextAlignmentVertical
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
@@ -84,8 +87,12 @@ class NavigationPanel(Widget):
     if ng.awaitingConfirm:
       side = 'left' if ng.maneuverDirection < 0 else 'right' if ng.maneuverDirection > 0 else ''
       return f'Signal {side}' if side else 'Signal to turn'
-    if ng.aboutToFire:
-      return 'Auto turn ready'
+    if ng.aboutToFire or (hasattr(ng, 'preActionS') and ng.preActionS > 0.05):
+      return nav_guided_pre_action_cue(
+        int(ng.maneuverDirection),
+        float(getattr(ng, 'preActionS', 0.0) or 0.0),
+        maneuver_kind=int(getattr(ng, 'maneuverKind', 1) or 1),
+      )
     if ng.active:
       mtype = ''
       if sm.valid.get('navInstruction', False):
