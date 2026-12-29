@@ -21,6 +21,13 @@ _GPS = {
 # a navRoute is thinned to at most this many points: ~23 kB, well under the data channel's 64 kB message limit
 NAV_ROUTE_MAX_POINTS = 1000
 
+# RiView Springbock / Chronos badge defaults when ModelManager names are absent
+JETLINK_BIG_MODEL_DEFAULT = "Springbock"
+JETLINK_FALLBACK_MODEL_DEFAULT = "Chronos"
+JETLINK_TRANSPORT_USB3 = "usb3"
+# Jetlink status is tiny; keep well under modelV2 rate so older tablets stay cool
+JETLINK_RATE_HZ = 2.0
+
 # a leaf is True (floats rounded to 3 places) or the number of places to keep, a struct (or a list of structs) is a dict
 # of its fields
 OPVIEW_FIELDS: dict[str, dict] = {
@@ -28,6 +35,8 @@ OPVIEW_FIELDS: dict[str, dict] = {
     "position": _XYZ, "laneLines": _XYZ, "laneLineProbs": True, "roadEdges": _XYZ, "roadEdgeStds": True,
     "acceleration": {"x": True},
     "meta": {"disengagePredictions": {"brakeDisengageProbs": True, "steerOverrideProbs": True}},  # the confidence ball
+    # Jetlink / big-model health for RiView Springbock badge (older APKs ignore unknown keys)
+    "big": True, "modelExecutionTime": True, "frameDropPerc": True,
   },
   "carState": {
     "vEgo": True, "vEgoCluster": True, "vCruiseCluster": True, "aEgo": True,
@@ -107,6 +116,7 @@ OPVIEW_RATES_HZ: dict[str, float] = {
   "narrowRoadCameraState": 1.,
   "carControlSP": 10., "vehicleParameters": 10., "gpsLocationExternal": 5., "gpsLocation": 5., "navInstruction": 2.,
   "navRoute": 5.,  # navd sends it when it changes and every 10 s, all of them go through
+  "jetlink": JETLINK_RATE_HZ,  # synthetic Springbock / Chronos health for RiView
 }
 
 
@@ -153,8 +163,86 @@ def slim_nav_route(msg: Any) -> dict:
   return {"coordinates": [[round(lat, 5), round(lon, 5)] for lat, lon in coords]}
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+  try:
+    v = float(value)
+  except (TypeError, ValueError):
+    return default
+  return v if math.isfinite(v) else default
+
+
+def _bundle_display_name(bundle: Any) -> str | None:
+  """Best-effort ModelManager bundle display/internal name from a dict or cereal reader."""
+  if bundle is None:
+    return None
+  try:
+    if isinstance(bundle, dict):
+      name = bundle.get("displayName") or bundle.get("internalName") or bundle.get("display_name")
+    else:
+      name = getattr(bundle, "displayName", None) or getattr(bundle, "internalName", None)
+    if isinstance(name, str) and name.strip():
+      return name.strip()
+  except Exception:
+    return None
+  return None
+
+
+def jetlink_telemetry(model_msg: Any = None, *,
+                      big_model_name: str | None = None,
+                      fallback_model_name: str | None = None,
+                      link_on: bool | None = None) -> dict[str, Any]:
+  """Build a RiView `jetlink` health object from modelV2 (+ optional ModelManager names).
+
+  Fail-safe: missing model / absent fields → Chronos-style fallback defaults.
+  Older RiView APKs ignore unknown JSON keys; this object is additive only.
+  """
+  big = False
+  frame_s = 0.0
+  drops = 0.0
+  if model_msg is not None:
+    try:
+      big = bool(getattr(model_msg, "big", False))
+    except Exception:
+      big = False
+    try:
+      frame_s = _safe_float(getattr(model_msg, "modelExecutionTime", 0.0))
+    except Exception:
+      frame_s = 0.0
+    try:
+      drops = _safe_float(getattr(model_msg, "frameDropPerc", 0.0))
+    except Exception:
+      drops = 0.0
+
+  # link_on None → infer from big (Jetlink host publishing the big model)
+  jetlink_live = bool(link_on) if link_on is not None else big
+  big_active = bool(big and jetlink_live)
+  fallback_active = not big_active
+
+  if big_active:
+    model_name = (big_model_name or "").strip() or JETLINK_BIG_MODEL_DEFAULT
+    # Short badge label: "Springbock Model" → "Springbock"
+    if model_name.lower().endswith(" model"):
+      model_name = model_name[: -len(" model")].strip() or JETLINK_BIG_MODEL_DEFAULT
+    transport = JETLINK_TRANSPORT_USB3
+  else:
+    model_name = (fallback_model_name or "").strip() or JETLINK_FALLBACK_MODEL_DEFAULT
+    transport = ""
+
+  return {
+    "bigActive": big_active,
+    "fallbackActive": fallback_active,
+    "modelName": model_name,
+    "frameTimeMs": round(max(frame_s, 0.0) * 1000.0, 1),
+    "drops": round(max(drops, 0.0), 2),
+    "transport": transport,
+  }
+
+
 def slim(service: str, msg: Any) -> Any:
   if service == "navRoute":
     return slim_nav_route(msg)
+  if service == "jetlink":
+    # Synthetic message already a plain dict from jetlink_telemetry()
+    return msg if isinstance(msg, dict) else jetlink_telemetry(msg)
   spec = OPVIEW_FIELDS.get(service)
   return _plain(msg) if spec is None else pick(msg, spec)

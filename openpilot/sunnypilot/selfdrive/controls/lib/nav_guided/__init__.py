@@ -11,6 +11,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   NavManeuverSide,
   maneuver_kind_label,
   nav_guided_slowdown_cue,
+  next_chained_maneuver,
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
@@ -50,6 +51,7 @@ __all__ = [
   "fallback_geometry",
   "maneuver_kind_label",
   "nav_guided_slowdown_cue",
+  "next_chained_maneuver",
   "parse_nav_maneuver",
   "resolve_geometry_from_sm",
   "slowdown_start_distance",

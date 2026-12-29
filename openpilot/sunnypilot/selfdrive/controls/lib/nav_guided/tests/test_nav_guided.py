@@ -28,9 +28,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   maneuver_kind_label,
   nav_guided_pre_action_cue,
   nav_guided_slowdown_cue,
+  next_chained_maneuver,
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  FALLBACK_ROUNDABOUT_DEFAULT,
+  ROUNDABOUT_SPEED_MAX,
   RoutePolylineCache,
   analyze_route_geometry,
   fallback_geometry,
@@ -39,6 +42,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   EXIT_SPEED_MIN,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
+  EXIT_GENTLE_FLOOR,
   EXIT_HEAVY_DECEL_M,
   EXIT_SLOWDOWN_START_M,
   EXIT_TARGET_SPEED,
@@ -98,10 +102,12 @@ class DummyCarState:
 
 
 class DummyNav:
-  def __init__(self, maneuverType="", maneuverModifier="", maneuverDistance=0.):
+  def __init__(self, maneuverType="", maneuverModifier="", maneuverDistance=0.,
+               allManeuvers=None):
     self.maneuverType = maneuverType
     self.maneuverModifier = maneuverModifier
     self.maneuverDistance = maneuverDistance
+    self.allManeuvers = allManeuvers or []
 
 
 class DummyCarControl:
@@ -193,6 +199,10 @@ class TestParseNavManeuver(OpenpilotTestCase):
     ("end of road", "right", 20., NavManeuverKind.TURN, NavManeuverSide.RIGHT),
     ("off ramp", "right", 120., NavManeuverKind.EXIT, NavManeuverSide.RIGHT),
     ("fork", "slight left", 200., NavManeuverKind.EXIT, NavManeuverSide.LEFT),
+    ("roundabout", "right", 60., NavManeuverKind.ROUNDABOUT, NavManeuverSide.RIGHT),
+    ("rotary", "left", 45., NavManeuverKind.ROUNDABOUT, NavManeuverSide.LEFT),
+    ("roundabout turn", "right", 30., NavManeuverKind.ROUNDABOUT, NavManeuverSide.RIGHT),
+    ("exit roundabout", "left", 25., NavManeuverKind.ROUNDABOUT, NavManeuverSide.LEFT),
     # notification + slight* is a keep-lane prompt, NOT an exit
     ("notification", "slight right", 180., NavManeuverKind.NONE, NavManeuverSide.NONE),
     ("notification", "slight left", 200., NavManeuverKind.NONE, NavManeuverSide.NONE),
@@ -212,6 +222,11 @@ class TestParseNavManeuver(OpenpilotTestCase):
     m = parse_nav_maneuver("notification", "slight right", 180.)
     assert m.kind == NavManeuverKind.NONE
     assert not m.valid
+
+  def test_roundabout_label(self):
+    assert maneuver_kind_label("roundabout") == "roundabout"
+    assert maneuver_kind_label("exit roundabout") == "roundabout"
+    assert maneuver_kind_label("off ramp") == "exit"
 
 
 class TestRouteGeometry(OpenpilotTestCase):
@@ -1370,3 +1385,198 @@ class TestNavGuidedReplayHarness(OpenpilotTestCase):
     assert catalog["fingerprint"] == "RIVIAN_R1"
     assert catalog["n_train"] + catalog["n_holdout"] == 24
     assert catalog["n_holdout"] >= 1
+
+
+class TestRoundabout(OpenpilotTestCase):
+  def test_sparse_geometry_fallback_speed(self):
+    geom = fallback_geometry(NavManeuverKind.ROUNDABOUT, "right")
+    assert geom.valid and not geom.from_route
+    v = target_speed_from_geometry(NavManeuverKind.ROUNDABOUT, geom, "right")
+    assert abs(v - FALLBACK_ROUNDABOUT_DEFAULT) < 1e-6 or v <= ROUNDABOUT_SPEED_MAX
+    mph = v * CV.MS_TO_MPH
+    assert 12.0 - 0.5 <= mph <= 15.0 + 0.5
+
+  def test_roundabout_desire_fires_late_not_premature(self):
+    """Far from the island: no turn desire. Close in: blinker-confirm fires."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+
+    d_far = NavGuidedDesire()
+    d_far.enabled = True
+    d_far.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d_far.frame = 1
+    # 80 m out — outside late roundabout window (≤55 / ≤40 for entry)
+    d_far.update(cs, True, DummyNav("roundabout", "right", 80.), nav_fresh=True)
+    assert d_far.turn_direction == TurnDirection.none
+
+    # Fresh controller at 28 m (inside entry cap) → fire
+    d_near = NavGuidedDesire()
+    d_near.enabled = True
+    d_near.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d_near.frame = 1
+    d_near.update(cs, True, DummyNav("roundabout", "right", 28.), nav_fresh=True)
+    assert d_near.turn_direction == TurnDirection.turnRight
+
+  def test_exit_roundabout_in_window(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d.frame = 1
+    nav = DummyNav("exit roundabout", "left", 35.)
+    cs = DummyCarState(vEgo=7., leftBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_roundabout_respects_bsm_and_edge(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.frame = 1
+    nav = DummyNav("roundabout turn", "right", 25.)
+    cs_bsm = DummyCarState(vEgo=7., rightBlinker=True, rightBlindspot=True)
+    d.update(cs_bsm, True, nav, nav_fresh=True, blindspot_right=True)
+    assert d.turn_direction == TurnDirection.none
+    cs_edge = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs_edge, True, nav, nav_fresh=True, right_edge=True)
+    assert d.turn_direction == TurnDirection.none
+
+  def test_roundabout_slowdown_active(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("roundabout", "right", 80.), recv_time=50.0,
+                car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm, True, False, 18., 0., 25., now=51.0)
+    assert ctrl.is_active
+    assert ctrl.maneuver_kind == int(NavManeuverKind.ROUNDABOUT)
+    assert ctrl.target_speed <= ROUNDABOUT_SPEED_MAX + 1e-3
+    assert ctrl.output_v_target < 18.0
+
+
+class TestChainedManeuvers(OpenpilotTestCase):
+  def test_next_chained_maneuver_gap_window(self):
+    current = parse_nav_maneuver("off ramp", "right", 100.)
+    all_m = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 175., "type": "turn", "modifier": "right"},  # gap 75 → chain
+      {"distance": 400., "type": "turn", "modifier": "left"},   # too far
+    ]
+    nxt = next_chained_maneuver(all_m, current)
+    assert nxt is not None
+    assert nxt.kind == NavManeuverKind.TURN
+    assert abs(nxt.distance - 175.) < 1e-6
+
+    # Gap too small
+    all_near = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 120., "type": "turn", "modifier": "right"},
+    ]
+    assert next_chained_maneuver(all_near, current) is None
+
+    # Gap too large
+    all_far = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 250., "type": "turn", "modifier": "right"},
+    ]
+    assert next_chained_maneuver(all_far, current) is None
+
+  def test_chain_includes_roundabout(self):
+    current = parse_nav_maneuver("off ramp", "right", 90.)
+    all_m = [
+      {"distance": 90., "type": "off ramp", "modifier": "right"},
+      {"distance": 160., "type": "roundabout", "modifier": "right"},
+    ]
+    nxt = next_chained_maneuver(all_m, current)
+    assert nxt is not None and nxt.kind == NavManeuverKind.ROUNDABOUT
+
+  def test_chained_exit_keeps_monotonic_speed_envelope(self):
+    """Off-ramp with an immediate turn: no mid-junction accel toward cruise."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    all_m = [
+      type("M", (), {"distance": 90., "type": "off ramp", "modifier": "right"})(),
+      type("M", (), {"distance": 160., "type": "turn", "modifier": "right"})(),
+    ]
+    nav = DummyNav("off ramp", "right", 90., allManeuvers=all_m)
+    sm = FakeSM(nav, recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    # Drive through the exit approach while chained turn sits ~70 m beyond
+    targets = []
+    maneuver_targets = []
+    for i in range(40):
+      dist = max(5.0, 90.0 - i * 2.0)
+      nav.maneuverDistance = dist
+      # Keep absolute follow-up distance consistent with shrinking gap
+      all_m[0].distance = dist
+      all_m[1].distance = dist + 70.0
+      sm.recv_time["navInstruction"] = 10.0 + i * 0.05
+      ctrl.update(sm, True, False, 28.0 - i * 0.15, -0.3, 35., now=11.0 + i * 0.05)
+      if ctrl.is_active and ctrl.output_v_target < V_CRUISE_UNSET - 1.0:
+        targets.append(ctrl.output_v_target)
+        maneuver_targets.append(ctrl.target_speed)
+
+    assert len(targets) >= 8
+    # Monotonic non-increasing projected envelope (allow tiny float noise)
+    for a, b in zip(targets, targets[1:]):
+      assert b <= a + 0.35, (a, b, targets)
+    # Chained turn dominates: maneuver target stays at turn speed, not exit gentle floor
+    assert max(maneuver_targets) < 25.0 * CV.MPH_TO_MS
+    assert max(maneuver_targets) < EXIT_GENTLE_FLOOR - 1.0
+    # Never soft-release / climb back toward cruise while the chain is live
+    assert all(t < 35.0 for t in targets)
+
+  def test_exit_lc_to_turn_clears_latch(self):
+    """After exit LC completes, following turn desire is not blocked by exit latch."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.alc.param_read_counter = 1
+
+    # Complete an exit LC
+    nav_exit = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25., rightBlinker=True, steeringPressed=True, steeringTorque=-1.0)
+    for _ in range(20):
+      dh.update(cs, True, 0.5, nav_instruction=nav_exit, nav_fresh=True)
+    assert dh.nav_guided.exit_lc_done
+
+    # Nav advances to an immediate right turn — latch must clear
+    # vEgo under LaneTurnValue (20 mph) so turn speed gate passes
+    nav_turn = DummyNav("turn", "right", 40.)
+    cs_turn = DummyCarState(vEgo=7., rightBlinker=True)
+    for _ in range(8):
+      dh.update(cs_turn, True, 0., nav_instruction=nav_turn, nav_fresh=True)
+    assert not dh.nav_guided.exit_lc_done
+    assert dh.nav_guided.turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+
+  def test_post_turn_cooldown_still_blocks_phantom_driveway(self):
+    """5 s post-turn cooldown still suppresses an adjacent driveway blinker after a chain."""
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.lane_turn_controller.enabled = False
+    nav = DummyNav("turn", "right", 40.)
+    # Complete a turn (steering deep enough to latch started)
+    for _ in range(PRE_ACTION_FRAMES + 10):
+      dh.update(DummyCarState(vEgo=7., steeringAngleDeg=-200.), True, 0.,
+                nav_instruction=nav, nav_fresh=True)
+    assert dh.turn_started
+    # Blinker / nav drop → cooldown arms
+    for _ in range(5):
+      dh.update(DummyCarState(vEgo=7.), True, 0., nav_instruction=None, nav_fresh=False)
+    assert dh.turn_cooldown > 0.
+    # New turn signal during cooldown must not fire (phantom driveway)
+    out = []
+    for _ in range(PRE_ACTION_FRAMES + 5):
+      dh.update(DummyCarState(vEgo=7.), True, 0., nav_instruction=nav, nav_fresh=True)
+      out.append(dh.desire)
+    assert all(d == log.Desire.none for d in out)

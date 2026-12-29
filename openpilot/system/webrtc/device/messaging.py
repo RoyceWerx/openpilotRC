@@ -10,6 +10,7 @@ import time
 from opendbc.car.structs import car
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
+from openpilot import jetlink_adapter
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCentering, get_lane_centering
 from openpilot.system.webrtc import opview_slim
 from openpilot.system.webrtc.opview_nav import nav_destination
@@ -49,6 +50,9 @@ class CerealOutgoingMessageProxy:
     self._car: dict[str, Any] | None = None
     self._live_mtime: float | None = None
     self._can = messaging.sub_sock("can", conflate=True) if opview else None  # only the newest, for the power split
+    # Jetlink / Springbock badge: cache ModelManager names (params JSON), refresh slowly
+    self._jetlink_names: tuple[str | None, str | None] = (None, None)
+    self._jetlink_names_at: float = 0.0
 
   def add_channel(self, channel):
     self.channels.append(channel)
@@ -124,6 +128,9 @@ class CerealOutgoingMessageProxy:
       self._send("opviewParams", self._opview_params(), time.monotonic_ns())
       self._send_rivian_state()
 
+    if self.opview:
+      self._maybe_send_jetlink(now)
+
     if self._can is not None and (self._car or {}).get("CarBrand") == "rivian" and \
        now - self._last_sent.get("powerSplit", 0.) >= POWER_SPLIT_GAP_S:
       self._last_sent["powerSplit"] = now
@@ -148,6 +155,47 @@ class CerealOutgoingMessageProxy:
     # the bridge stamps its frames with the epoch time, so the age is taken on that clock
     data["ageS"] = round(max(time.time() - at, 0.0), 1) if isinstance(at, (int, float)) else None  # noqa: TID251
     self._send("rivianState", data, time.monotonic_ns())
+
+  def _jetlink_model_names(self, now: float) -> tuple[str | None, str | None]:
+    """(big_name, fallback_name) from ModelManager params; cached ~2 s to avoid hot-loop JSON."""
+    if now - self._jetlink_names_at < 2.0 and self._jetlink_names_at > 0.0:
+      return self._jetlink_names
+    big_name = fallback_name = None
+    try:
+      big_name = opview_slim._bundle_display_name(self.params.get("ModelManager_ActiveBundleChestnut"))
+      fallback_name = opview_slim._bundle_display_name(self.params.get("ModelManager_ActiveBundle"))
+    except Exception:
+      pass
+    self._jetlink_names = (big_name, fallback_name)
+    self._jetlink_names_at = now
+    return self._jetlink_names
+
+  def _maybe_send_jetlink(self, now: float) -> None:
+    """Synthetic `jetlink` health for RiView (Springbock USB 3 vs Chronos fallback)."""
+    if now - self._last_sent.get("jetlink", 0.) < opview_slim.min_gap_s("jetlink"):
+      return
+    # Prefer live modelV2 when subscribed; else emit safe Chronos defaults
+    model = None
+    mono = time.monotonic_ns()
+    try:
+      if self.sm.seen.get("modelV2", False):
+        model = self.sm["modelV2"]
+        mono = self.sm.logMonoTime.get("modelV2", mono)
+    except Exception:
+      model = None
+    big_name, fallback_name = self._jetlink_model_names(now)
+    try:
+      link_on = bool(jetlink_adapter.link_on())
+    except Exception:
+      link_on = None
+    data = opview_slim.jetlink_telemetry(
+      model,
+      big_model_name=big_name,
+      fallback_model_name=fallback_name,
+      link_on=link_on,
+    )
+    self._last_sent["jetlink"] = now
+    self._send("jetlink", data, mono)
 
   async def run(self):
     while True:

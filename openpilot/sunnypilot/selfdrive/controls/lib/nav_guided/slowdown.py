@@ -28,17 +28,23 @@ A_CRUISE_MIN = -0.5
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  A_LAT_COMFORT,
+  CHAIN_CURVATURE_LOOKAHEAD_M,
   RoutePolylineCache,
+  fallback_geometry,
+  peak_curvature_lookahead,
   resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   FrozenDistanceTracker,
   NavGuidedTriggerMode,
+  NavManeuver,
   NavManeuverKind,
   NavManeuverSide,
   maneuver_direction_int,
   nav_instruction_fresh,
+  next_chained_maneuver,
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import PreActionCountdown
@@ -46,6 +52,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import Pr
 # Reference start distances (used as floors/ceilings around the speed-dependent plan)
 TURN_SLOWDOWN_START_M = 160.0
 EXIT_SLOWDOWN_START_M = 320.0
+ROUNDABOUT_SLOWDOWN_START_M = 140.0
 # Heavy exit decel only this close — LC window opens earlier (see desire.EXIT_LC_MAX_M)
 EXIT_HEAVY_DECEL_M = 120.0
 # In-lane gentle floor before the heavy window (keep highway travel lane near cruise)
@@ -54,6 +61,7 @@ EXIT_GENTLE_FLOOR = 55.0 * CV.MPH_TO_MS
 # Legacy fixed targets kept for tests / fallback reference
 TURN_TARGET_SPEED = 15.0 * CV.MPH_TO_MS
 EXIT_TARGET_SPEED = 40.0 * CV.MPH_TO_MS
+ROUNDABOUT_TARGET_SPEED = 13.0 * CV.MPH_TO_MS
 
 # Comfortable longitudinal limits.
 # Planning accel uses |A_CRUISE_MIN| so start distance isn't undershot when the
@@ -74,6 +82,8 @@ NAV_STALE_S = 3.0
 # Desire-window distances mirrored for HUD awaitingConfirm / aboutToFire
 TURN_DESIRE_MAX_M = 90.0
 TURN_DESIRE_MIN_M = 2.0
+ROUNDABOUT_DESIRE_MAX_M = 55.0
+ROUNDABOUT_DESIRE_MIN_M = 4.0
 EXIT_LC_MAX_M = 400.0
 EXIT_LC_MIN_M = 40.0
 
@@ -237,6 +247,41 @@ class NavGuidedSlowdown:
       sm, distance, maneuver.kind, maneuver.maneuver_modifier, cache=self._route_cache,
     )
 
+  def _chain_followup_speed(self, sm, maneuver: NavManeuver, distance: float,
+                            v_current: float) -> float | None:
+    """More-restrictive target from a back-to-back turn/roundabout after an exit.
+
+    Uses allManeuvers gap (50–120 m) plus navRoute curvature lookahead beyond
+    the current apex so the envelope stays smooth/monotonic through the chain.
+    """
+    try:
+      all_m = sm["navInstruction"].allManeuvers if sm is not None else None
+    except Exception:
+      all_m = None
+    nxt = next_chained_maneuver(all_m, maneuver)
+    if nxt is None:
+      return None
+
+    next_geom = resolve_geometry_from_sm(
+      sm, float(nxt.distance), nxt.kind, nxt.maneuver_modifier, cache=self._route_cache,
+    )
+    if not next_geom.valid:
+      next_geom = fallback_geometry(nxt.kind, nxt.maneuver_modifier)
+    v_next = target_speed_from_geometry(nxt.kind, next_geom, nxt.maneuver_modifier)
+
+    # Peak curvature beyond the current apex (route cache) can only tighten the floor
+    cached = self._route_cache.cached
+    if cached is not None:
+      try:
+        kappa_ahead = peak_curvature_lookahead(cached, distance, CHAIN_CURVATURE_LOOKAHEAD_M)
+        if kappa_ahead > 1e-4:
+          v_curve = math.sqrt(A_LAT_COMFORT / kappa_ahead)
+          v_next = min(v_next, v_curve)
+      except Exception:
+        pass
+
+    return float(min(v_current, v_next))
+
   def _update_hud(self, maneuver, distance: float, v_maneuver: float, CS) -> None:
     self.maneuver_direction = maneuver_direction_int(maneuver.side)
     self.maneuver_distance = float(distance)
@@ -244,8 +289,12 @@ class NavGuidedSlowdown:
     self.maneuver_kind = int(maneuver.kind)
 
     in_turn_window = maneuver.kind == NavManeuverKind.TURN and TURN_DESIRE_MIN_M <= distance <= TURN_DESIRE_MAX_M
+    in_rb_window = (
+      maneuver.kind == NavManeuverKind.ROUNDABOUT
+      and ROUNDABOUT_DESIRE_MIN_M <= distance <= ROUNDABOUT_DESIRE_MAX_M
+    )
     in_exit_window = maneuver.kind == NavManeuverKind.EXIT and EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
-    in_window = in_turn_window or in_exit_window
+    in_window = in_turn_window or in_rb_window or in_exit_window
 
     blinker_match = (
       (maneuver.side == NavManeuverSide.LEFT and CS.leftBlinker and not CS.rightBlinker) or
@@ -256,6 +305,8 @@ class NavGuidedSlowdown:
     # Match DesireHelper gates so HUD/chime only arm when Auto can actually fire
     if maneuver.kind == NavManeuverKind.TURN:
       fire_speed_ok = CS.vEgo <= (25.0 * CV.MPH_TO_MS)
+    elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
+      fire_speed_ok = CS.vEgo <= (20.0 * CV.MPH_TO_MS)
     elif maneuver.kind == NavManeuverKind.EXIT:
       fire_speed_ok = CS.vEgo >= (20.0 * CV.MPH_TO_MS)
     else:
@@ -347,16 +398,31 @@ class NavGuidedSlowdown:
 
     v_maneuver = target_speed_from_geometry(maneuver.kind, geom, maneuver.maneuver_modifier)
 
+    # Off-ramp → immediate turn/roundabout: hold the tighter of the two so we
+    # never accelerate back toward cruise between apexes.
+    chained = self._chain_followup_speed(sm, maneuver, distance, v_maneuver)
+    if chained is not None:
+      v_maneuver = chained
+
     if maneuver.kind == NavManeuverKind.TURN:
       floor_m = 100.0 if geom.is_gentle else TURN_SLOWDOWN_START_M
       ceiling_m = 420.0 if geom.is_sharp else 360.0
       start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
+    elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
+      floor_m = ROUNDABOUT_SLOWDOWN_START_M
+      ceiling_m = 360.0
+      start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
     elif maneuver.kind == NavManeuverKind.EXIT:
-      # Cap in-lane slowdown gently until close enough for the ramp / post-LC
-      if distance > EXIT_HEAVY_DECEL_M:
+      # Cap in-lane slowdown gently until close enough for the ramp / post-LC —
+      # but never lift above a chained follow-up turn/roundabout target.
+      if distance > EXIT_HEAVY_DECEL_M and chained is None:
         v_maneuver = max(v_maneuver, EXIT_GENTLE_FLOOR)
       floor_m = 160.0 if geom.is_gentle else 200.0
       ceiling_m = max(EXIT_SLOWDOWN_START_M, 480.0)
+      # With a chained follow-up, start slowing earlier so the envelope is monotonic
+      if chained is not None:
+        floor_m = max(floor_m, TURN_SLOWDOWN_START_M)
+        ceiling_m = max(ceiling_m, 520.0)
       start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
     else:
       if self._begin_or_continue_release(v_ego, v_cruise):
@@ -371,6 +437,14 @@ class NavGuidedSlowdown:
       v_ego, a_ego, distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,
     )
     if v_t >= V_CRUISE_UNSET - 1.0 or not math.isfinite(v_t) or v_t >= v_cruise:
+      # Chained follow-up still ahead: do not soft-release / accel toward cruise
+      if chained is not None and self.is_active:
+        self.output_v_target = min(self.v_target if self.v_target < V_CRUISE_UNSET - 1.0 else v_maneuver,
+                                   v_maneuver)
+        self.output_a_target = min(self.a_target, 0.0)
+        self.is_active = True
+        self._releasing = False
+        return
       if self.is_active or self._releasing:
         if self._begin_or_continue_release(v_ego, v_cruise):
           return
@@ -385,6 +459,9 @@ class NavGuidedSlowdown:
 
     self._releasing = False
     self._release_elapsed_s = 0.0
+    # Monotonic envelope: never raise v_target mid-chain once we're already slowing
+    if chained is not None and self.is_active and self.v_target < V_CRUISE_UNSET - 1.0:
+      v_t = min(v_t, self.v_target)
     self.v_target = v_t
     self.a_target = a_t
     self._prev_a_cmd = a_t

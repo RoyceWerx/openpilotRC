@@ -48,6 +48,8 @@ TURN_SPEED_MIN = 8.0 * CV.MPH_TO_MS
 TURN_SPEED_MAX = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MIN = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MAX = 55.0 * CV.MPH_TO_MS
+ROUNDABOUT_SPEED_MIN = 8.0 * CV.MPH_TO_MS
+ROUNDABOUT_SPEED_MAX = 18.0 * CV.MPH_TO_MS
 
 # Instruction-modifier fallbacks when geometry is unavailable
 FALLBACK_TURN_SPEED = {
@@ -63,6 +65,8 @@ FALLBACK_EXIT_SPEED = {
   "slight right": 50.0 * CV.MPH_TO_MS,
 }
 FALLBACK_EXIT_DEFAULT = 40.0 * CV.MPH_TO_MS
+# Sparse geometry: conservative roundabout entry (~12–15 mph band)
+FALLBACK_ROUNDABOUT_DEFAULT = 13.0 * CV.MPH_TO_MS
 
 # Heuristic turn angles (deg) when only the modifier is known
 FALLBACK_TURN_ANGLE_DEG = {
@@ -74,6 +78,10 @@ FALLBACK_TURN_ANGLE_DEG = {
   "left": 90.0,
   "right": 90.0,
 }
+FALLBACK_ROUNDABOUT_ANGLE_DEG = 90.0
+
+# Lookahead beyond the current apex for chained off-ramp → turn envelopes
+CHAIN_CURVATURE_LOOKAHEAD_M = 120.0
 
 
 @dataclass(frozen=True)
@@ -357,8 +365,15 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
 def fallback_geometry(kind: NavManeuverKind, maneuver_modifier: str | None) -> RouteGeometry:
   """Instruction-only geometry when navRoute is sparse or unavailable."""
   mod = (maneuver_modifier or "").strip().lower()
-  angle = FALLBACK_TURN_ANGLE_DEG.get(mod, 90.0 if kind == NavManeuverKind.TURN else 35.0)
-  chord = 30.0 if kind == NavManeuverKind.TURN else 60.0
+  if kind == NavManeuverKind.ROUNDABOUT:
+    angle = FALLBACK_ROUNDABOUT_ANGLE_DEG
+    chord = 25.0
+  elif kind == NavManeuverKind.TURN:
+    angle = FALLBACK_TURN_ANGLE_DEG.get(mod, 90.0)
+    chord = 30.0
+  else:
+    angle = FALLBACK_TURN_ANGLE_DEG.get(mod, 35.0)
+    chord = 60.0
   kappa = abs(math.radians(angle)) / max(chord, 1.0)
   return RouteGeometry(
     valid=True,
@@ -377,8 +392,13 @@ def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
 
   Tight 90°+ intersection turns → slow so the R1S doesn't swing wide.
   Gentle highway forks → stay closer to cruise instead of dumping to 40 mph.
+  Roundabouts → conservative entry (~12–15 mph) when geometry is sparse.
   """
   mod = (maneuver_modifier or "").strip().lower()
+
+  # Sparse / instruction-only roundabout geometry → fixed conservative entry
+  if kind == NavManeuverKind.ROUNDABOUT and (not geometry.from_route or geometry.curvature <= 1e-4):
+    return FALLBACK_ROUNDABOUT_DEFAULT
 
   if geometry.valid and geometry.curvature > 1e-4:
     v = math.sqrt(A_LAT_COMFORT / geometry.curvature)
@@ -387,6 +407,8 @@ def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
       return FALLBACK_TURN_SPEED.get(mod, FALLBACK_TURN_DEFAULT)
     if kind == NavManeuverKind.EXIT:
       return FALLBACK_EXIT_SPEED.get(mod, FALLBACK_EXIT_DEFAULT)
+    if kind == NavManeuverKind.ROUNDABOUT:
+      return FALLBACK_ROUNDABOUT_DEFAULT
     return FALLBACK_TURN_DEFAULT
 
   if kind == NavManeuverKind.TURN:
@@ -403,12 +425,30 @@ def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
       v = max(v, 45.0 * CV.MPH_TO_MS)
     return float(np.clip(v, EXIT_SPEED_MIN, EXIT_SPEED_MAX))
 
+  if kind == NavManeuverKind.ROUNDABOUT:
+    # Roundabout geometry often underestimates curvature at the island — bias slow.
+    v *= 0.9
+    return float(np.clip(v, ROUNDABOUT_SPEED_MIN, ROUNDABOUT_SPEED_MAX))
+
   return float(np.clip(v, TURN_SPEED_MIN, TURN_SPEED_MAX))
+
+
+def peak_curvature_lookahead(cached: CachedRoutePolyline | None,
+                              center_m: float,
+                              ahead_m: float = CHAIN_CURVATURE_LOOKAHEAD_M) -> float:
+  """Peak Menger curvature from center_m out to center_m+ahead_m (chained envelope)."""
+  if cached is None or ahead_m <= 0.0:
+    return 0.0
+  kappa, _ = _peak_curvature_near(cached, center_m + ahead_m * 0.5, half_window_m=ahead_m * 0.5)
+  return float(kappa)
 
 
 def desire_distance_window(kind: NavManeuverKind, geometry: RouteGeometry,
                            default_min: float, default_max: float) -> tuple[float, float]:
-  """Widen the desire activation window for sharp turns so recognition isn't late."""
+  """Widen/narrow the desire activation window by kind + geometry."""
+  if kind == NavManeuverKind.ROUNDABOUT:
+    # Fire late so the R1S doesn't cut across the center island
+    return default_min, min(default_max, 55.0)
   if kind != NavManeuverKind.TURN or not geometry.valid:
     return default_min, default_max
   if geometry.is_sharp:

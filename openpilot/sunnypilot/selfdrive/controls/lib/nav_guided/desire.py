@@ -44,6 +44,11 @@ TURN_DESIRE_MAX_M = 90.0
 TURN_DESIRE_MIN_M = 2.0
 TURN_DESIRE_MAX_SPEED = 25.0 * CV.MPH_TO_MS  # hard ceiling; LaneTurnValue is the soft cap
 
+# Roundabout: fire late so we don't cut across the center island
+ROUNDABOUT_DESIRE_MAX_M = 55.0
+ROUNDABOUT_DESIRE_MIN_M = 4.0
+ROUNDABOUT_DESIRE_MAX_SPEED = 20.0 * CV.MPH_TO_MS
+
 # Highway exit lane change window (m) — opens earlier than heavy exit decel
 EXIT_LC_MAX_M = 400.0
 EXIT_LC_MIN_M = 40.0
@@ -212,10 +217,19 @@ class NavGuidedDesire:
       return CS.steeringTorque < 0
     return False
 
-  def _turn_speed_ok(self, v_ego: float) -> bool:
-    # Soft cap from LaneTurnValue; hard ceiling from TURN_DESIRE_MAX_SPEED
-    cap = min(TURN_DESIRE_MAX_SPEED, max(self.lane_turn_value, 5.0 * CV.MPH_TO_MS))
+  def _turn_speed_ok(self, v_ego: float, *, roundabout: bool = False) -> bool:
+    # Soft cap from LaneTurnValue; hard ceiling from TURN / ROUNDABOUT max
+    hard = ROUNDABOUT_DESIRE_MAX_SPEED if roundabout else TURN_DESIRE_MAX_SPEED
+    cap = min(hard, max(self.lane_turn_value, 5.0 * CV.MPH_TO_MS))
     return v_ego <= cap
+
+  def _fire_turn_desire(self, side: NavManeuverSide, auto_mode: bool, confirmed: bool,
+                        _auto_may_fire) -> None:
+    if _auto_may_fire():
+      self.turn_direction = (
+        TurnDirection.turnLeft if side == NavManeuverSide.LEFT else TurnDirection.turnRight
+      )
+      self.auto_turn = auto_mode and not confirmed
 
   def update(self, CS, lateral_active: bool, nav_instruction, *,
              blindspot_left: bool = False, blindspot_right: bool = False,
@@ -269,7 +283,9 @@ class NavGuidedDesire:
       self._prev_right_blinker = CS.rightBlinker
       return
 
-    # Maneuver change → clear suppress / exit-LC latch / confirm hold
+    # Maneuver change → clear suppress / exit-LC latch / confirm hold.
+    # Critical for exit → immediate turn/roundabout chains: a stale exit-LC
+    # latch must never block the following turn desire.
     if self._maneuver_key != maneuver.key:
       self._maneuver_key = maneuver.key
       self._reset_maneuver_state()
@@ -320,7 +336,7 @@ class NavGuidedDesire:
     self.geometry_from_route = bool(geom.from_route)
 
     # Exit-bearing completion: heading has swept through the geometry turn
-    if maneuver.kind == NavManeuverKind.TURN and geom.exit_bearing_delta_rad > 0.1:
+    if maneuver.kind in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT) and geom.exit_bearing_delta_rad > 0.1:
       frac = turn_heading_rad / geom.exit_bearing_delta_rad
       self.turn_complete = frac >= EXIT_BEARING_COMPLETE_FRAC
     else:
@@ -370,11 +386,26 @@ class NavGuidedDesire:
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
       if in_window and speed_ok and not blindspot and not edge:
         if auto_mode or confirmed:
-          if _auto_may_fire():
-            self.turn_direction = (
-              TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
-            )
-            self.auto_turn = auto_mode and not confirmed
+          self._fire_turn_desire(maneuver.side, auto_mode, confirmed, _auto_may_fire)
+      else:
+        self._reset_pre_action()
+
+    # --- Roundabouts / rotaries (late window — don't cut the island) ---
+    elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
+      d_min, d_max = desire_distance_window(
+        maneuver.kind, geom, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M,
+      )
+      # Entry ("roundabout"/"rotary") waits even closer than "exit roundabout"
+      mtype = (maneuver.maneuver_type or "").strip().lower()
+      if mtype in ("roundabout", "rotary"):
+        d_max = min(d_max, 40.0)
+      in_window = d_min <= distance <= d_max
+      speed_ok = self._turn_speed_ok(CS.vEgo, roundabout=True)
+      blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
+      edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
+      if in_window and speed_ok and not blindspot and not edge:
+        if auto_mode or confirmed:
+          self._fire_turn_desire(maneuver.side, auto_mode, confirmed, _auto_may_fire)
       else:
         self._reset_pre_action()
 

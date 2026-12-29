@@ -225,7 +225,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     targetSpeed @8 :Float32;    # geometry-aware entry speed (m/s)
     preActionS @9 :Float32;     # seconds remaining in Auto pre-action countdown (0 = idle/done)
     turnAngleDeg @10 :Float32;  # abs navRoute turn angle (0 if unknown)
-    maneuverKind @11 :Int8;     # 0 none, 1 turn, 2 exit
+    maneuverKind @11 :Int8;     # 0 none, 1 turn, 2 exit, 4 roundabout
     geometryValid @12 :Bool;    # True when turnAngleDeg came from live navRoute
   }
 

@@ -28,6 +28,7 @@ class NavManeuverKind(IntEnum):
   TURN = 1          # intersection turn → turnLeft / turnRight desire + slowdown
   EXIT = 2          # highway off-ramp / fork → laneChange* desire + slowdown
   CONTINUE = 3      # keep going; no desire, optional mild slowdown only if needed
+  ROUNDABOUT = 4    # roundabout / rotary / exit roundabout → late turn desire + slow entry
 
 
 class NavManeuverSide(IntEnum):
@@ -40,7 +41,14 @@ class NavManeuverSide(IntEnum):
 _TURN_TYPES = frozenset({
   "turn",
   "end of road",
+})
+
+# Mapbox types for roundabouts / rotaries (entry, in-circle turn, exit)
+_ROUNDABOUT_TYPES = frozenset({
+  "roundabout",
+  "rotary",
   "roundabout turn",
+  "exit roundabout",
 })
 
 # Mapbox types that mean leave the current through lanes (exit / fork)
@@ -58,6 +66,10 @@ _RIGHT_MODIFIERS = frozenset({"right", "slight right", "sharp right"})
 FROZEN_DIST_EPS_M = 0.75
 FROZEN_DIST_MIN_SPEED = 2.0  # m/s
 FROZEN_DIST_MAX_S = 2.0
+
+# Back-to-back off-ramp → turn / roundabout chain window (m between apexes)
+CHAIN_GAP_MIN_M = 50.0
+CHAIN_GAP_MAX_M = 120.0
 
 
 @dataclass(frozen=True)
@@ -90,7 +102,7 @@ def _side_from_modifier(modifier: str) -> NavManeuverSide:
 def parse_nav_maneuver(maneuver_type: str | None,
                        maneuver_modifier: str | None,
                        maneuver_distance: float | None) -> NavManeuver:
-  """Classify a navInstruction into turn / exit / none.
+  """Classify a navInstruction into turn / exit / roundabout / none.
 
   Fail-safe: missing type, unknown type, straight-only, or bad distance → NONE.
   Note: type == "notification" is NEVER treated as an exit — those are routine
@@ -113,10 +125,60 @@ def parse_nav_maneuver(maneuver_type: str | None,
   if mtype in _TURN_TYPES:
     return NavManeuver(NavManeuverKind.TURN, side, distance, mtype, modifier)
 
+  if mtype in _ROUNDABOUT_TYPES:
+    return NavManeuver(NavManeuverKind.ROUNDABOUT, side, distance, mtype, modifier)
+
   if mtype in _EXIT_TYPES:
     return NavManeuver(NavManeuverKind.EXIT, side, distance, mtype, modifier)
 
   return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier)
+
+
+def next_chained_maneuver(all_maneuvers,
+                          current: NavManeuver,
+                          *,
+                          gap_min_m: float = CHAIN_GAP_MIN_M,
+                          gap_max_m: float = CHAIN_GAP_MAX_M) -> NavManeuver | None:
+  """Next turn/roundabout after an exit within the back-to-back gap window.
+
+  `all_maneuvers` is Mapbox/navd's list of {distance, type, modifier} (absolute
+  remaining distances). Returns None when there is no chained follow-up.
+  """
+  if current is None or not current.valid or current.kind != NavManeuverKind.EXIT:
+    return None
+  if all_maneuvers is None:
+    return None
+
+  try:
+    items = list(all_maneuvers)
+  except TypeError:
+    return None
+
+  best: NavManeuver | None = None
+  best_gap = float("inf")
+  for item in items:
+    try:
+      if isinstance(item, dict):
+        mtype, mod, dist = item.get("type"), item.get("modifier"), item.get("distance")
+      else:
+        mtype = getattr(item, "type", None)
+        mod = getattr(item, "modifier", None)
+        dist = getattr(item, "distance", None)
+    except Exception:
+      continue
+    nxt = parse_nav_maneuver(mtype, mod, dist)
+    if not nxt.valid or nxt.kind not in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT):
+      continue
+    gap = float(nxt.distance) - float(current.distance)
+    # Same absolute distance as current (duplicate of the active exit) → skip
+    if gap < gap_min_m - 1e-3:
+      continue
+    if gap > gap_max_m + 1e-3:
+      continue
+    if gap < best_gap:
+      best_gap = gap
+      best = nxt
+  return best
 
 
 def nav_instruction_fresh(sm, service: str = "navInstruction", max_age: float = 3.0,
@@ -184,10 +246,12 @@ def maneuver_direction_int(side: NavManeuverSide) -> int:
 
 
 def maneuver_kind_label(maneuver_type: str | None) -> str:
-  """HUD wording: 'turn' vs 'exit' from Mapbox maneuverType."""
+  """HUD wording: 'turn' / 'exit' / 'roundabout' from Mapbox maneuverType."""
   mtype = (maneuver_type or "").strip().lower()
   if mtype in _EXIT_TYPES:
     return "exit"
+  if mtype in _ROUNDABOUT_TYPES:
+    return "roundabout"
   return "turn"
 
 
@@ -206,7 +270,12 @@ def nav_guided_pre_action_cue(maneuver_direction: int, pre_action_s: float, *,
                               maneuver_kind: int = 1) -> str:
   """Directional Auto pre-action cue (e.g. '→ turn right in 1.7s')."""
   side = 'left' if maneuver_direction < 0 else 'right' if maneuver_direction > 0 else ''
-  kind = 'exit' if maneuver_kind == int(NavManeuverKind.EXIT) else 'turn'
+  if maneuver_kind == int(NavManeuverKind.EXIT):
+    kind = 'exit'
+  elif maneuver_kind == int(NavManeuverKind.ROUNDABOUT):
+    kind = 'roundabout'
+  else:
+    kind = 'turn'
   if pre_action_s > 0.05:
     arrow = '←' if maneuver_direction < 0 else '→' if maneuver_direction > 0 else ''
     label = f'{kind} {side}'.strip() if side else kind
