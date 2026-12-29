@@ -86,7 +86,9 @@ class NavigationPanel(Widget):
       return ''
     if ng.awaitingConfirm:
       side = 'left' if ng.maneuverDirection < 0 else 'right' if ng.maneuverDirection > 0 else ''
-      return f'Signal {side}' if side else 'Signal to turn'
+      dist = float(getattr(ng, 'maneuverDistance', 0.0) or 0.0)
+      base = f'Signal {side}' if side else 'Signal to turn'
+      return f'{base} · {format_distance(max(0, dist))}' if dist > 1.0 else base
     if ng.aboutToFire or (hasattr(ng, 'preActionS') and ng.preActionS > 0.05):
       return nav_guided_pre_action_cue(
         int(ng.maneuverDirection),
@@ -97,7 +99,14 @@ class NavigationPanel(Widget):
       mtype = ''
       if sm.valid.get('navInstruction', False):
         mtype = sm['navInstruction'].maneuverType or ''
-      return nav_guided_slowdown_cue(mtype, float(ng.targetSpeed), is_metric=ui_state.is_metric)
+      cue = nav_guided_slowdown_cue(mtype, float(ng.targetSpeed), is_metric=ui_state.is_metric)
+      # Surface route source so the driver knows Rivian Google Maps vs Mapbox fallback
+      src = str(getattr(ng, 'routeSource', '') or '')
+      if src == 'rivian_google_maps':
+        return cue
+      if src == 'mapbox_fallback':
+        return f'{cue} · mapbox' if cue else 'Mapbox route'
+      return cue
     return ''
 
   def _draw_status(self, rect):

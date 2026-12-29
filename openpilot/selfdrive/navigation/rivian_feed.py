@@ -459,6 +459,8 @@ class DestinationWriter:
     self.key: tuple | None = None
     self.written: dict[str, float] | None = None
     self.polyline_hash: str | None = None
+    self.stop_index: int | None = None
+    self.trip_id: str | None = None
 
   def _now(self) -> float:
     if self.clock is not None:
@@ -471,6 +473,8 @@ class DestinationWriter:
 
   def _clear_handoff(self) -> None:
     self.polyline_hash = None
+    self.stop_index = None
+    self.trip_id = None
     try:
       os.remove(self.route_file)
     except OSError:
@@ -483,6 +487,8 @@ class DestinationWriter:
       "hash": self._polyline_hash(polyline),
       "destination": {"latitude": target.latitude, "longitude": target.longitude},
       "tripId": target.trip_id,
+      "stopIndex": int(target.index),
+      "stopCount": int(target.count),
       "updated_at": self._now(),
       "source": "rivian_bridge",
     }
@@ -494,21 +500,36 @@ class DestinationWriter:
       json.dump(payload, f, separators=(",", ":"))
     os.replace(tmp, self.route_file)
 
-  def _sync_handoff(self, target: Target, polyline: str | None) -> str | None:
-    """Write or clear the Rivian polyline handoff. Returns a log-safe note, or None."""
+  def _sync_handoff(self, target: Target, polyline: str | None, *, force: bool = False) -> str | None:
+    """Write or clear the Rivian polyline handoff. Returns a log-safe note, or None.
+
+    `force` rewrites even when the polyline hash is unchanged — required on stop
+    advances so navd sees the new destination / stopIndex / tripId immediately
+    and does not keep stale maneuvers from the finished leg.
+    """
     if not polyline:
       had = self.polyline_hash is not None
       self._clear_handoff()
       return "cleared Rivian route polyline (missing from trip)" if had else None
     h = self._polyline_hash(polyline)
-    if h == self.polyline_hash:
+    same_leg = (
+      h == self.polyline_hash
+      and self.stop_index == target.index
+      and self.trip_id == target.trip_id
+    )
+    if same_leg and not force:
       return None
     try:
       self._write_handoff(target, polyline)
     except OSError:
       return None
     changed = self.polyline_hash is not None
+    stop_changed = self.stop_index is not None and self.stop_index != target.index
     self.polyline_hash = h
+    self.stop_index = target.index
+    self.trip_id = target.trip_id
+    if stop_changed:
+      return f"advanced to stop {target.index + 1} of {target.count}"
     return "updated Rivian route polyline" if changed else "set Rivian route polyline"
 
   def apply(self, target: Target | None, polyline: str | None = None) -> str | None:
@@ -536,9 +557,11 @@ class DestinationWriter:
       # Same stop: still refresh the polyline when Rivian reroutes (alternate route / missed turn)
       note = self._sync_handoff(target, polyline)
       return note
+    # Stop / destination advanced: rewrite NavDestination + handoff together so
+    # navd immediately recalculates the next leg (no stale maneuvers held).
     dest = {"latitude": target.latitude, "longitude": target.longitude}
     self.params.put("NavDestination", dest, block=True)
     self.key, self.written = target.key, dest
-    poly_note = self._sync_handoff(target, polyline)
+    poly_note = self._sync_handoff(target, polyline, force=True)
     msg = f"set the destination to {target.describe()}"
     return f"{msg}; {poly_note}" if poly_note else msg

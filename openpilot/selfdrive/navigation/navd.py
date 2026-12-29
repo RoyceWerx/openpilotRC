@@ -14,8 +14,9 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, local_meters
 from openpilot.selfdrive.navigation.rivian_route_match import (
-  NAV_ROUTE_FILE, ROUTE_SOURCE_FALLBACK, ROUTE_SOURCE_RIVIAN,
-  bearings_param, read_nav_route_handoff, sample_constrained_coordinates,
+  DEVIATION_COUNTER_MIN, NAV_ROUTE_FILE, ROUTE_SOURCE_FALLBACK, ROUTE_SOURCE_RIVIAN,
+  bearings_param, read_nav_route_handoff, route_deviation_needs_rematch,
+  sample_constrained_coordinates, sample_dense_rematch_coordinates,
   update_route_source, validate_handoff, waypoints_param,
 )
 
@@ -25,6 +26,8 @@ REROUTE_COUNTER_MIN = 3
 ROUTE_RESEND_PERIOD = 10  # updates (seconds); a restarted mapsd gets the route within this
 RECOMPUTE_HOLD = 10  # updates (seconds) between route requests; a new destination skips it
 POLYLINE_REROUTE_HOLD = 3  # updates between Rivian Google Maps polyline-change recalcs (debounce)
+# Debounce between Google Maps off-route dense rematches (separate from off-route ego hold)
+DEVIATION_REROUTE_HOLD = 5
 LAST_POSITION_PARAM = "LastGPSPositionFused"  # mapd's fallback position; gps_fuser also saves it every 60 s, navd at stops
 LAST_POSITION_MIN_MOVE = 50  # meters moved before the saved position is updated
 LAST_POSITION_PERIOD = 300  # seconds between saves while moving; a stop is saved right away
@@ -135,8 +138,14 @@ class RouteEngine:
     self.reroute_counter = 0
     self.requested_destination = None  # the last destination a route was requested for
     self.requested_polyline_hash = None  # Rivian Google Maps polyline last used for a request
+    self.requested_stop_index = None  # Rivian multi-stop index last used for a request
     self.route_source = ROUTE_SOURCE_FALLBACK
     self.polyline_recompute_hold = 0
+    self.deviation_counter = 0
+    self.deviation_recompute_hold = 0
+    self.previously_deviated = False
+    self._pending_dense_divergence: int | None = None  # set when a dense rematch is requested
+    self._v_ego_ms: float | None = None
 
     # Until the GPS has a fix after a cold start, route from where the car was last seen.
     # A real fix replaces it, and the usual off-route check reroutes if the car moved.
@@ -155,7 +164,9 @@ class RouteEngine:
     if source is not None:
       gps = self.sm[source]
       self.last_position, self.last_bearing = (gps.longitude, gps.latitude), gps.bearingDeg
-      self.save_last_position(getattr(gps, 'speed', None))
+      speed = getattr(gps, 'speed', None)
+      self._v_ego_ms = float(speed) if speed is not None else self._v_ego_ms
+      self.save_last_position(speed)
     route = self.route
     try:
       self.recompute_route(gps_ok=source is not None)
@@ -171,6 +182,30 @@ class RouteEngine:
     raw = read_nav_route_handoff(self.rivian_route_file)
     return validate_handoff(raw, destination, now=time.time())  # noqa: TID251 - compare to wall stamp from rivian_bridge
 
+  def _matched_route_lonlat(self) -> list[tuple[float, float]] | None:
+    """Active Mapbox-matched navRoute as [(lon, lat), ...], or None."""
+    if self.route_geometry is None or not len(self.route_geometry):
+      return None
+    try:
+      coords = np.concatenate(self.route_geometry)
+    except ValueError:
+      return None
+    if coords.size < 4:
+      return None
+    return [(float(lon), float(lat)) for lon, lat in coords.tolist()]
+
+  def _google_maps_deviation(self, handoff) -> tuple[bool, float, int | None]:
+    """Cross-track of Mapbox-matched route vs Rivian Google Maps polyline."""
+    if handoff is None or self.route_source != ROUTE_SOURCE_RIVIAN:
+      return False, 0.0, None
+    return route_deviation_needs_rematch(
+      matched_lonlat=self._matched_route_lonlat(),
+      rivian_points_latlon=handoff.get("points"),
+      ego_lonlat=self.last_position,
+      v_ego_ms=self._v_ego_ms,
+      previously_deviated=self.previously_deviated,
+    )
+
   def recompute_route(self, gps_ok: bool):
     if self.last_position is None:
       return
@@ -180,8 +215,13 @@ class RouteEngine:
       self.clear_route()
       self.recompute_hold = 0
       self.polyline_recompute_hold = 0
+      self.deviation_recompute_hold = 0
+      self.deviation_counter = 0
+      self.previously_deviated = False
       self.requested_destination = None
       self.requested_polyline_hash = None
+      self.requested_stop_index = None
+      self._pending_dense_divergence = None
       return
     new_destination = (destination['longitude'], destination['latitude'])
 
@@ -191,23 +231,61 @@ class RouteEngine:
 
     handoff = self._rivian_handoff(new_destination)
     polyline_hash = handoff.get("hash") if handoff else None
+    stop_index = handoff.get("stopIndex") if handoff else None
     polyline_changed = (
       polyline_hash is not None and polyline_hash != self.requested_polyline_hash
+    )
+    # Multi-stop / charger handoff: stop index advanced with a fresh polyline
+    stop_changed = (
+      stop_index is not None
+      and self.requested_stop_index is not None
+      and stop_index != self.requested_stop_index
     )
 
     self.recompute_hold -= 1
     self.polyline_recompute_hold -= 1
+    self.deviation_recompute_hold -= 1
+
+    # Google Maps off-route: Mapbox-matched geometry drifted, or ego recovered onto Rivian
+    needs_dev, xt_m, div_idx = self._google_maps_deviation(handoff)
+    if needs_dev:
+      self.deviation_counter += 1
+      self.previously_deviated = True
+    else:
+      self.deviation_counter = 0
+    force_deviation = (
+      needs_dev
+      and self.deviation_counter > DEVIATION_COUNTER_MIN
+      and self.deviation_recompute_hold <= 0
+    )
+
     recompute = self.should_recompute() or new_destination != self.nav_destination
     # A destination the user just set routes right away; Rivian Google Maps reroutes
-    # (polyline hash change) use a shorter debounce; off-route retries wait out the hold
-    force_dest = new_destination != self.requested_destination
-    force_polyline = polyline_changed and self.polyline_recompute_hold <= 0
-    if (recompute and self.recompute_hold <= 0) or force_dest or force_polyline:
+    # (polyline hash / stop advance) use a shorter debounce; off-route retries wait out the hold
+    force_dest = new_destination != self.requested_destination or stop_changed
+    force_polyline = (polyline_changed or stop_changed) and self.polyline_recompute_hold <= 0
+    if force_dest or force_polyline or force_deviation or (recompute and self.recompute_hold <= 0):
+      # Drop stale maneuvers immediately on stop advance / destination change so
+      # HUD + nav_guided never keep the finished leg's banner while rematching.
+      if force_dest or stop_changed:
+        self.clear_route(keep_destination=True)
       self.recompute_hold = RECOMPUTE_HOLD
-      if force_polyline:
+      if force_polyline or stop_changed:
         self.polyline_recompute_hold = POLYLINE_REROUTE_HOLD
-      self.calculate_route(new_destination)
+      if force_deviation:
+        self.deviation_recompute_hold = DEVIATION_REROUTE_HOLD
+        self._pending_dense_divergence = div_idx
+        cloudlog.event(
+          "navd.rivian_route_deviation",
+          cross_track_m=round(xt_m, 1),
+          divergence_index=div_idx,
+          stop_index=stop_index,
+        )
+      else:
+        self._pending_dense_divergence = None
+      self.calculate_route(new_destination, stop_index=stop_index)
       self.reroute_counter = 0
+      self.deviation_counter = 0
 
   def _directions_params(self, token, lang, n_coords: int) -> dict:
     params = {
@@ -227,7 +305,8 @@ class RouteEngine:
       params['waypoints'] = waypoints
     return params
 
-  def _apply_route_response(self, r, route_source: str, polyline_hash: str | None) -> bool:
+  def _apply_route_response(self, r, route_source: str, polyline_hash: str | None,
+                            stop_index: int | None = None) -> bool:
     if not len(r.get('routes') or []):
       cloudlog.warning("Got empty route response")
       return False
@@ -241,8 +320,13 @@ class RouteEngine:
     self.step_idx = 0
     self.route_source = route_source
     self.requested_polyline_hash = polyline_hash
+    if stop_index is not None:
+      self.requested_stop_index = stop_index
+    # A successful Rivian-constrained match clears the recovery latch
+    if route_source == ROUTE_SOURCE_RIVIAN:
+      self.previously_deviated = False
     update_route_source(self.rivian_route_file, route_source)
-    cloudlog.event("navd.route_source", source=route_source)
+    cloudlog.event("navd.route_source", source=route_source, stop_index=stop_index)
     return True
 
   def _request_directions(self, coords: list[tuple[float, float]], token, lang):
@@ -255,11 +339,13 @@ class RouteEngine:
     resp.raise_for_status()
     return resp.json(), params
 
-  def calculate_route(self, destination):
+  def calculate_route(self, destination, stop_index: int | None = None):
     assert self.last_position is not None
     cloudlog.warning(f"Calculating route {self.last_position} -> {destination}")
     self.nav_destination = destination
     self.requested_destination = destination
+    dense_div = self._pending_dense_divergence
+    self._pending_dense_divergence = None
 
     lang = self.params.get('LanguageSetting')
     if lang is not None:
@@ -272,11 +358,21 @@ class RouteEngine:
     handoff = self._rivian_handoff(destination)
     constrained_coords = None
     polyline_hash = None
+    if stop_index is None and handoff is not None:
+      stop_index = handoff.get("stopIndex")
     if handoff is not None:
       try:
-        constrained_coords = sample_constrained_coordinates(
-          handoff["points"], self.last_position, destination,
-        )
+        if dense_div is not None:
+          constrained_coords = sample_dense_rematch_coordinates(
+            handoff["points"], self.last_position, destination,
+            divergence_index=dense_div,
+          )
+          cloudlog.event("navd.rivian_dense_rematch", divergence_index=dense_div,
+                         n_coords=len(constrained_coords))
+        else:
+          constrained_coords = sample_constrained_coordinates(
+            handoff["points"], self.last_position, destination,
+          )
         polyline_hash = handoff.get("hash")
       except Exception:
         cloudlog.exception("navd.rivian_polyline_sample_failed")
@@ -287,15 +383,27 @@ class RouteEngine:
       if constrained_coords is not None and len(constrained_coords) >= 2:
         try:
           r, _ = self._request_directions(constrained_coords, token, lang)
-          if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash):
+          if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
             return
           cloudlog.event("navd.rivian_constrained_empty", error=True)
         except requests.exceptions.RequestException:
           cloudlog.exception("navd.rivian_constrained_failed")
+          # Dense rematch failed: try a normal constrained sample before Mapbox fallback
+          if dense_div is not None and handoff is not None:
+            try:
+              fallback_coords = sample_constrained_coordinates(
+                handoff["points"], self.last_position, destination,
+              )
+              r, _ = self._request_directions(fallback_coords, token, lang)
+              if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
+                return
+            except requests.exceptions.RequestException:
+              cloudlog.exception("navd.rivian_constrained_retry_failed")
 
       # Fail-safe: standard point-to-point Mapbox Directions (Level 2 — never stall nav)
       r, _ = self._request_directions([self.last_position, destination], token, lang)
-      if self._apply_route_response(r, ROUTE_SOURCE_FALLBACK, polyline_hash if constrained_coords else None):
+      if self._apply_route_response(r, ROUTE_SOURCE_FALLBACK, polyline_hash if constrained_coords else None,
+                                    stop_index=stop_index):
         return
       self.clear_route()
 
@@ -375,11 +483,17 @@ class RouteEngine:
     self.params.put(LAST_POSITION_PARAM, json.dumps({'latitude': lat, 'longitude': lon}))
     self.saved_position, self.saved_at = self.last_position, now
 
-  def clear_route(self):
+  def clear_route(self, keep_destination: bool = False):
+    """Drop the active Mapbox route (and its maneuvers).
+
+    `keep_destination=True` is used on multi-stop advances so we clear stale
+    banners immediately while calculate_route fills the next leg.
+    """
     self.route = None
     self.route_geometry = None
     self.step_idx = None
-    self.nav_destination = None
+    if not keep_destination:
+      self.nav_destination = None
     self.route_source = ROUTE_SOURCE_FALLBACK
 
   def should_recompute(self):

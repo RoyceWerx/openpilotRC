@@ -227,6 +227,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     turnAngleDeg @10 :Float32;  # abs navRoute turn angle (0 if unknown)
     maneuverKind @11 :Int8;     # 0 none, 1 turn, 2 exit, 4 roundabout
     geometryValid @12 :Bool;    # True when turnAngleDeg came from live navRoute
+    routeSource @13 :Text;      # "rivian_google_maps" | "mapbox_fallback" | ""
   }
 
   struct DynamicExperimentalControlDEPRECATED {
