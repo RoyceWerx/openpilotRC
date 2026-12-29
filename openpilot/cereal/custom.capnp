@@ -207,9 +207,26 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   aTarget @5 :Float32;
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
+  navGuided @8 :NavGuided;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
+  }
+
+  struct NavGuided {
+    enabled @0 :Bool;
+    active @1 :Bool;
+    vTarget @2 :Float32;
+    aTarget @3 :Float32;
+    awaitingConfirm @4 :Bool;   # blinker-confirm: in window, waiting for signal/nudge
+    aboutToFire @5 :Bool;       # Auto mode: pre-action countdown in progress
+    maneuverDirection @6 :Int8; # -1 left, 0 none, +1 right
+    maneuverDistance @7 :Float32;
+    targetSpeed @8 :Float32;    # geometry-aware entry speed (m/s)
+    preActionS @9 :Float32;     # seconds remaining in Auto pre-action countdown (0 = idle/done)
+    turnAngleDeg @10 :Float32;  # abs navRoute turn angle (0 if unknown)
+    maneuverKind @11 :Int8;     # 0 none, 1 turn, 2 exit, 4 roundabout
+    geometryValid @12 :Bool;    # True when turnAngleDeg came from live navRoute
   }
 
   struct DynamicExperimentalControlDEPRECATED {
@@ -322,6 +339,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     sccVision @1;
     sccMap @2;
     speedLimitAssist @3;
+    navGuided @4;
   }
 
   struct E2eAlerts {
@@ -380,6 +398,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     jetlinkLost @27;
     accTurnedOffByCar @28;  # Rivian: the stock ACM left ACC on its own while openpilot was engaged
     speedLimitFollowPending @29;  # Rivian: set speed moves to the new speed limit in 5 s unless the driver changes it
+    navGuidedPreAction @30;  # Auto nav-guided: soft chime when the 1.5–2 s pre-action countdown starts
   }
 }
 

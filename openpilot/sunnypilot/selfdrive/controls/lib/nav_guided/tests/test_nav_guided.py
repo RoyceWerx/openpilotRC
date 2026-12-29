@@ -1,0 +1,1582 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from openpilot.cereal import log, custom
+from openpilot.common.constants import CV
+from openpilot.common.params import Params
+from openpilot.common.parameterized import parameterized
+from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
+from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
+from openpilot.common.realtime import DT_MDL
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  FrozenDistanceTracker,
+  NavGuidedTriggerMode,
+  NavManeuverKind,
+  NavManeuverSide,
+  maneuver_kind_label,
+  nav_guided_pre_action_cue,
+  nav_guided_slowdown_cue,
+  next_chained_maneuver,
+  parse_nav_maneuver,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  FALLBACK_ROUNDABOUT_DEFAULT,
+  ROUNDABOUT_SPEED_MAX,
+  RoutePolylineCache,
+  analyze_route_geometry,
+  fallback_geometry,
+  target_speed_from_geometry,
+  TURN_SPEED_MAX,
+  EXIT_SPEED_MIN,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
+  EXIT_GENTLE_FLOOR,
+  EXIT_HEAVY_DECEL_M,
+  EXIT_SLOWDOWN_START_M,
+  EXIT_TARGET_SPEED,
+  RELEASE_ACCEL,
+  RELEASE_RAMP_S,
+  TARGET_ACCEL_MIN,
+  TARGET_JERK_MIN,
+  TURN_SLOWDOWN_START_M,
+  TURN_TARGET_SPEED,
+  compute_nav_slowdown_target,
+  slowdown_start_distance,
+  NavGuidedSlowdown,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
+  NavGuidedDesire,
+  EXIT_BEARING_COMPLETE_FRAC,
+  EXIT_LC_MAX_M,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.pre_action import (
+  PRE_ACTION_MAX_S,
+  PRE_ACTION_MIN_S,
+  PRE_ACTION_S,
+  PreActionCountdown,
+)
+
+# Auto mode waits PRE_ACTION_S before firing; +1 frame for floating edge
+PRE_ACTION_FRAMES = int(math.ceil(PRE_ACTION_S / DT_MDL)) + 1
+
+
+def auto_tick(d: NavGuidedDesire, cs, nav, frames: int = PRE_ACTION_FRAMES, **kwargs):
+  """Advance Auto desire through the pre-action countdown."""
+  for _ in range(frames):
+    d.update(cs, True, nav, nav_fresh=True, **kwargs)
+  return d
+from openpilot.cereal import custom as custom_cereal
+LongitudinalPlanSource = custom_cereal.LongitudinalPlanSP.LongitudinalPlanSource
+
+TurnDirection = custom.ModelDataV2SP.TurnDirection
+LaneChangeDirection = log.LaneChangeDirection
+
+# Rough meters-per-degree at mid latitudes for synthetic routes
+M_PER_DEG_LAT = 111320.0
+
+
+class DummyCarState:
+  def __init__(self, vEgo=0., leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
+               steeringPressed=False, steeringTorque=0., brakePressed=False, steeringAngleDeg=0.):
+    self.vEgo = vEgo
+    self.steeringAngleDeg = steeringAngleDeg
+    self.leftBlinker = leftBlinker
+    self.rightBlinker = rightBlinker
+    self.leftBlindspot = leftBlindspot
+    self.rightBlindspot = rightBlindspot
+    self.steeringPressed = steeringPressed
+    self.steeringTorque = steeringTorque
+    self.brakePressed = brakePressed
+
+
+class DummyNav:
+  def __init__(self, maneuverType="", maneuverModifier="", maneuverDistance=0.,
+               allManeuvers=None):
+    self.maneuverType = maneuverType
+    self.maneuverModifier = maneuverModifier
+    self.maneuverDistance = maneuverDistance
+    self.allManeuvers = allManeuvers or []
+
+
+class DummyCarControl:
+  def __init__(self, enabled=True, override=False):
+    self.enabled = enabled
+    self.cruiseControl = type("CC", (), {"override": override})()
+
+
+class FakeSM:
+  """Minimal SubMaster stand-in for NavGuidedSlowdown unit tests."""
+
+  def __init__(self, nav: DummyNav, recv_time: float, *, seen: bool = True, valid: bool = True,
+               car_state: DummyCarState | None = None, car_control: DummyCarControl | None = None):
+    self.seen = {"navInstruction": seen, "navRoute": False, "gpsLocation": False, "gpsLocationExternal": False}
+    self.valid = {"navInstruction": valid, "navRoute": False, "gpsLocation": False, "gpsLocationExternal": False}
+    self.recv_time = {"navInstruction": recv_time, "navRoute": 0.0, "gpsLocation": 0.0, "gpsLocationExternal": 0.0}
+    self._nav = nav
+    self._cs = car_state or DummyCarState(vEgo=20.)
+    if not hasattr(self._cs, "vCruiseCluster"):
+      self._cs.vCruiseCluster = 90.0
+    self._cc = car_control or DummyCarControl()
+
+  def __getitem__(self, key):
+    if key == "carState":
+      return self._cs
+    if key == "carControl":
+      return self._cc
+    if key == "navInstruction":
+      return self._nav
+    raise KeyError(key)
+
+
+def enable_nav_guided(mode: NavGuidedTriggerMode = NavGuidedTriggerMode.BLINKER_CONFIRM):
+  params = Params()
+  params.put_bool("NavGuidedDriving", True)
+  params.put("NavGuidedTriggerMode", int(mode))
+  params.put_bool("LaneTurnDesire", True)
+  params.put("LaneTurnValue", 20.0)
+  params.put("AutoLaneChangeTimer", int(AutoLaneChangeMode.NUDGE))
+
+
+def _polyline_right_angle(n_arm: int = 8) -> tuple[np.ndarray, float, float, float]:
+  """Northbound then eastbound 90° right turn. Ego near the corner approach."""
+  # Build in local meters then convert to lon/lat around (0, 0)
+  north = np.linspace(-80.0, 0.0, n_arm)
+  east = np.linspace(0.0, 80.0, n_arm)
+  xy = np.vstack([
+    np.column_stack([np.zeros(n_arm), north]),
+    np.column_stack([east[1:], np.zeros(n_arm - 1)]),
+  ])
+  # lon = east / (M_PER_DEG * cos(lat)), lat = north / M_PER_DEG
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  # Ego 40 m before the corner on the approach
+  ego_lat = -40.0 / M_PER_DEG_LAT
+  ego_lon = 0.0
+  maneuver_distance = 40.0
+  return route, ego_lon, ego_lat, maneuver_distance
+
+
+def _polyline_gentle_fork(angle_deg: float = 35.0, n: int = 12) -> tuple[np.ndarray, float, float, float]:
+  """Gentle bearing change approximating a highway fork."""
+  ahead = np.linspace(0.0, 150.0, n)
+  rad = math.radians(angle_deg)
+  # First half straight north, second half at angle_deg to the right
+  mid = n // 2
+  xy = np.zeros((n, 2))
+  xy[:mid, 1] = ahead[:mid]
+  # Continue from mid along angled direction
+  for i in range(mid, n):
+    d = ahead[i] - ahead[mid - 1]
+    xy[i, 0] = d * math.sin(rad)
+    xy[i, 1] = ahead[mid - 1] + d * math.cos(rad)
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  ego_lat = 10.0 / M_PER_DEG_LAT
+  ego_lon = 0.0
+  maneuver_distance = 60.0
+  return route, ego_lon, ego_lat, maneuver_distance
+
+
+class TestParseNavManeuver(OpenpilotTestCase):
+  @parameterized.expand([
+    ("turn", "left", 50., NavManeuverKind.TURN, NavManeuverSide.LEFT),
+    ("turn", "right", 40., NavManeuverKind.TURN, NavManeuverSide.RIGHT),
+    ("turn", "sharp left", 30., NavManeuverKind.TURN, NavManeuverSide.LEFT),
+    ("end of road", "right", 20., NavManeuverKind.TURN, NavManeuverSide.RIGHT),
+    ("off ramp", "right", 120., NavManeuverKind.EXIT, NavManeuverSide.RIGHT),
+    ("fork", "slight left", 200., NavManeuverKind.EXIT, NavManeuverSide.LEFT),
+    ("roundabout", "right", 60., NavManeuverKind.ROUNDABOUT, NavManeuverSide.RIGHT),
+    ("rotary", "left", 45., NavManeuverKind.ROUNDABOUT, NavManeuverSide.LEFT),
+    ("roundabout turn", "right", 30., NavManeuverKind.ROUNDABOUT, NavManeuverSide.RIGHT),
+    ("exit roundabout", "left", 25., NavManeuverKind.ROUNDABOUT, NavManeuverSide.LEFT),
+    # notification + slight* is a keep-lane prompt, NOT an exit
+    ("notification", "slight right", 180., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("notification", "slight left", 200., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("notification", "right", 180., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("continue", "straight", 100., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("turn", "straight", 50., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("", "left", 50., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    ("turn", "left", -1., NavManeuverKind.NONE, NavManeuverSide.NONE),
+    (None, None, None, NavManeuverKind.NONE, NavManeuverSide.NONE),
+  ])
+  def test_parse(self, mtype, modifier, distance, kind, side):
+    m = parse_nav_maneuver(mtype, modifier, distance)
+    assert m.kind == kind
+    assert m.side == side
+
+  def test_notification_does_not_trigger_exit(self):
+    m = parse_nav_maneuver("notification", "slight right", 180.)
+    assert m.kind == NavManeuverKind.NONE
+    assert not m.valid
+
+  def test_roundabout_label(self):
+    assert maneuver_kind_label("roundabout") == "roundabout"
+    assert maneuver_kind_label("exit roundabout") == "roundabout"
+    assert maneuver_kind_label("off ramp") == "exit"
+
+
+class TestRouteGeometry(OpenpilotTestCase):
+  def test_ninety_degree_turn(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    geom = analyze_route_geometry(route, lon, lat, dist)
+    assert geom.valid
+    assert geom.from_route
+    assert geom.abs_turn_angle_deg > 70.0
+    assert geom.curvature > 0.01
+    v = target_speed_from_geometry(NavManeuverKind.TURN, geom, "right")
+    assert v <= TURN_SPEED_MAX
+    assert v < 20.0 * CV.MPH_TO_MS  # tight turn → slower than a gentle one
+
+  def test_gentle_highway_fork(self):
+    route, lon, lat, dist = _polyline_gentle_fork(35.0)
+    geom = analyze_route_geometry(route, lon, lat, dist)
+    assert geom.valid
+    assert geom.abs_turn_angle_deg < 55.0
+    v_exit = target_speed_from_geometry(NavManeuverKind.EXIT, geom, "slight right")
+    assert v_exit >= EXIT_SPEED_MIN
+    # Gentle fork should stay well above a fixed 40 mph dump
+    assert v_exit >= 40.0 * CV.MPH_TO_MS - 1e-3
+
+  def test_sparse_polyline_falls_back(self):
+    sparse = np.array([[0.0, 0.0], [0.001, 0.001]])
+    geom = analyze_route_geometry(sparse, 0.0, 0.0, 40.0)
+    assert not geom.valid
+    fb = fallback_geometry(NavManeuverKind.TURN, "sharp right")
+    assert fb.valid and not fb.from_route
+    assert fb.abs_turn_angle_deg >= 90.0
+
+  def test_missing_route_falls_back(self):
+    geom = analyze_route_geometry(None, None, None, 40.0)
+    assert not geom.valid
+    v = target_speed_from_geometry(NavManeuverKind.TURN, fallback_geometry(NavManeuverKind.TURN, "left"), "left")
+    assert 5.0 * CV.MPH_TO_MS <= v <= 25.0 * CV.MPH_TO_MS
+
+  def test_curvature_speed_sharp_slower_than_gentle(self):
+    sharp = fallback_geometry(NavManeuverKind.TURN, "sharp right")
+    gentle = fallback_geometry(NavManeuverKind.TURN, "slight right")
+    v_sharp = target_speed_from_geometry(NavManeuverKind.TURN, sharp, "sharp right")
+    v_gentle = target_speed_from_geometry(NavManeuverKind.TURN, gentle, "slight right")
+    assert v_sharp < v_gentle
+
+
+class TestNavSlowdown(OpenpilotTestCase):
+  def test_no_slowdown_far_away(self):
+    v_t, a_t = compute_nav_slowdown_target(30., 0., TURN_SLOWDOWN_START_M + 50., TURN_TARGET_SPEED, TURN_SLOWDOWN_START_M)
+    assert v_t == V_CRUISE_UNSET
+    assert a_t == 0.0
+
+  def test_no_slowdown_already_slow(self):
+    v_t, a_t = compute_nav_slowdown_target(TURN_TARGET_SPEED - 1., 0., 80., TURN_TARGET_SPEED, TURN_SLOWDOWN_START_M)
+    assert v_t == V_CRUISE_UNSET
+
+  def test_comfortable_decel_bounds(self):
+    v_ego = 25.0
+    v_t, a_t = compute_nav_slowdown_target(v_ego, 0., 100., TURN_TARGET_SPEED, TURN_SLOWDOWN_START_M)
+    assert v_t < v_ego
+    assert v_t != V_CRUISE_UNSET
+    assert a_t >= TARGET_ACCEL_MIN - 1e-6
+    assert a_t <= 0.0
+
+  def test_exit_window_extends_beyond_turn(self):
+    v_ego = 30.0
+    v_turn, _ = compute_nav_slowdown_target(v_ego, 0., 250., TURN_TARGET_SPEED, TURN_SLOWDOWN_START_M)
+    v_exit, _ = compute_nav_slowdown_target(v_ego, 0., 250., EXIT_TARGET_SPEED, EXIT_SLOWDOWN_START_M)
+    assert v_turn == V_CRUISE_UNSET
+    assert v_exit != V_CRUISE_UNSET
+    assert v_exit >= EXIT_TARGET_SPEED - 1e-3
+
+  def test_missing_nav_falls_back(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    sm = FakeSM(DummyNav(), recv_time=0.0, seen=False, valid=False)
+    ctrl.update(sm, long_enabled=True, long_override=False, v_ego=20., a_ego=0., v_cruise=25., now=100.0)
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+
+  def test_stale_nav_ramps_out(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    # First: active slowdown with fresh nav
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert ctrl.is_active
+    prev_v = ctrl.output_v_target
+    # Then: stale nav — must ramp via RELEASE_ACCEL over multiple frames
+    sm_stale = FakeSM(DummyNav("turn", "right", 90.), recv_time=90.0, car_state=DummyCarState(vEgo=20.))
+    vs = []
+    for _ in range(5):
+      ctrl.update(sm_stale, True, False, 20., 0., 25., now=100.0)
+      vs.append(ctrl.output_v_target)
+      assert ctrl.output_a_target == RELEASE_ACCEL or ctrl.output_v_target == V_CRUISE_UNSET
+    assert vs[0] != V_CRUISE_UNSET
+    assert vs[0] >= prev_v - 1e-3
+    # Multi-frame: later frames advance toward cruise (or complete)
+    assert vs[-1] >= vs[0] - 1e-3 or vs[-1] == V_CRUISE_UNSET
+
+  def test_soft_release_multi_frame(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm, True, False, 18., 0., 30., now=100.0)
+    assert ctrl.is_active
+    start_v = ctrl.output_v_target
+    # Maneuver becomes invalid → soft release
+    sm_done = FakeSM(DummyNav("continue", "straight", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=18.))
+    frames_needed = int(RELEASE_RAMP_S / DT_MDL) + 2
+    released = False
+    last_v = start_v
+    for i in range(frames_needed):
+      ctrl.update(sm_done, True, False, 18., 0., 30., now=100.0)
+      if ctrl.output_v_target == V_CRUISE_UNSET:
+        released = True
+        assert i >= 2  # must not finish in a single frame
+        break
+      assert ctrl.output_v_target >= last_v - 1e-6
+      last_v = ctrl.output_v_target
+    assert released
+
+  def test_long_override_clears_immediately(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert ctrl.is_active
+    ctrl.update(sm, True, True, 20., 0., 25., now=100.0)  # long_override
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+    assert not ctrl.is_active
+    assert not ctrl._releasing
+
+  def test_speed_dependent_start_distance(self):
+    v_turn = TURN_TARGET_SPEED
+    d_55 = slowdown_start_distance(55.0 * CV.MPH_TO_MS, v_turn, floor_m=160.0, ceiling_m=420.0)
+    d_35 = slowdown_start_distance(35.0 * CV.MPH_TO_MS, v_turn, floor_m=160.0, ceiling_m=420.0)
+    assert d_55 > d_35
+    assert d_55 >= 200.0
+    v_exit_gentle = 55.0 * CV.MPH_TO_MS
+    d_75 = slowdown_start_distance(75.0 * CV.MPH_TO_MS, v_exit_gentle, floor_m=200.0, ceiling_m=480.0)
+    d_60 = slowdown_start_distance(60.0 * CV.MPH_TO_MS, v_exit_gentle, floor_m=200.0, ceiling_m=480.0)
+    assert d_75 >= d_60
+
+  def test_jerk_limits_against_prev_cmd(self):
+    v0, a0 = compute_nav_slowdown_target(30., 0., 150., TURN_TARGET_SPEED, 400., a_prev_cmd=0.0)
+    assert a0 >= TARGET_ACCEL_MIN - 1e-6
+    # Next frame cannot drop faster than TARGET_JERK_MIN * DT_MDL
+    v1, a1 = compute_nav_slowdown_target(30., -5., 150., TURN_TARGET_SPEED, 400., a_prev_cmd=a0)
+    assert a1 >= a0 + TARGET_JERK_MIN * DT_MDL - 1e-6
+
+  def test_exit_gentle_before_heavy_window(self):
+    """Far from exit: in-lane slowdown must not dump to the full exit target."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    # 250 m out — LC window is open, but heavy decel window is not
+    assert 250.0 > EXIT_HEAVY_DECEL_M
+    assert 250.0 <= EXIT_LC_MAX_M
+    sm = FakeSM(DummyNav("off ramp", "right", 250.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=30.))  # ~67 mph
+    ctrl.update(sm, True, False, 30., 0., 33., now=100.0)
+    if ctrl.is_active:
+      # Gentle floor keeps target near highway travel speed
+      assert ctrl.target_speed >= 50.0 * CV.MPH_TO_MS - 1e-3
+
+  def test_frozen_distance_triggers_stale(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert ctrl.is_active
+    # Same distance republished while moving for > FROZEN_DIST_MAX_S
+    frames = int(2.5 / DT_MDL)
+    for i in range(frames):
+      sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5 + i * DT_MDL,
+                  car_state=DummyCarState(vEgo=20.))
+      ctrl.update(sm, True, False, 20., 0., 25., now=100.0 + i * DT_MDL)
+    # Should have entered release or cleared after freeze detected
+    assert not ctrl.is_active or ctrl._releasing
+
+  def test_active_turn_slowdown(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert ctrl.is_active
+    assert ctrl.output_v_target < 25.
+    assert ctrl.output_a_target >= TARGET_ACCEL_MIN - 1e-6
+    assert ctrl.target_speed > 0.
+
+
+class TestNavDesire(OpenpilotTestCase):
+  def _desire(self, mode=NavGuidedTriggerMode.BLINKER_CONFIRM):
+    enable_nav_guided(mode)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = mode
+    d.frame = 1
+    return d
+
+  def test_default_trigger_mode_param(self):
+    params = Params()
+    raw = params.get("NavGuidedTriggerMode", return_default=True)
+    assert int(raw) == int(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    assert params.get_bool("NavGuidedDriving") is False
+    assert int(NavGuidedTriggerMode.AUTO) == 1
+    assert int(NavGuidedTriggerMode.HANDS_FREE) == int(NavGuidedTriggerMode.AUTO)
+
+  def test_blinker_confirm_turn_waits_for_blinker(self):
+    d = self._desire(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    nav = DummyNav("turn", "left", 50.)
+    cs = DummyCarState(vEgo=8., leftBlinker=False)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+
+    cs.leftBlinker = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_auto_turn_fires(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    cs = DummyCarState(vEgo=7.)
+    # Pre-action: no desire on the first frame
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert d.pre_action_active or d.chime_request
+    auto_tick(d, cs, nav)
+    assert d.turn_direction == TurnDirection.turnRight
+    assert d.auto_turn
+
+  def test_auto_turn_instant_with_blinker(self):
+    """Confirmed blinker skips the Auto pre-action countdown."""
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnRight
+    assert not d.auto_turn  # confirmed, not hands-free auto_turn
+
+  def test_turn_blindspot_blocks(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., leftBlindspot=True)
+    auto_tick(d, cs, nav, blindspot_left=True)
+    assert d.turn_direction == TurnDirection.none
+
+  def test_brake_tap_does_not_latch_suppress(self):
+    """Tapping brake for a red light must not permanently kill the turn."""
+    d = self._desire(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    nav = DummyNav("turn", "left", 40.)
+    # Approach with blinker
+    cs = DummyCarState(vEgo=7., leftBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+    # Brake tap
+    cs.brakePressed = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert not d._suppressed
+    # Release brake — turn should resume with blinker still on
+    cs.brakePressed = False
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_brake_then_blinker_rising_rearms(self):
+    """After opposite-blinker cancel, a matching blinker rising edge re-arms."""
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7.)
+    auto_tick(d, cs, nav)
+    assert d.turn_direction == TurnDirection.turnLeft
+    # Opposite blinker cancels and latches
+    cs.rightBlinker = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d._suppressed
+    assert d.turn_direction == TurnDirection.none
+    # Clear opposite, then rising matching blinker re-arms (instant — confirmed)
+    cs.rightBlinker = False
+    d.update(cs, True, nav, nav_fresh=True)
+    cs.leftBlinker = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert not d._suppressed
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_driver_override_opposite_blinker(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert d._suppressed
+
+  def test_stale_nav_no_desire(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7.)
+    d.update(cs, True, nav, nav_fresh=False)
+    assert d.turn_direction == TurnDirection.none
+
+  def test_exit_lane_change_blinker_confirm(self):
+    d = self._desire(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25.)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.lane_change_direction == LaneChangeDirection.none
+
+    cs.rightBlinker = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.lane_change_direction == LaneChangeDirection.right
+    # blinker-confirm must NOT bypass AutoLaneChangeTimer / nudge
+    assert not d.auto_lane_change
+
+  def test_notification_no_exit_desire(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("notification", "slight right", 180.)
+    cs = DummyCarState(vEgo=30.)
+    auto_tick(d, cs, nav)
+    assert d.lane_change_direction == LaneChangeDirection.none
+    assert d.turn_direction == TurnDirection.none
+
+  def test_turn_road_edge_blocks(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    cs = DummyCarState(vEgo=7.)
+    auto_tick(d, cs, nav, right_edge=True)
+    assert d.turn_direction == TurnDirection.none
+
+  def test_maneuver_change_resets_suppress(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav1 = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs, True, nav1, nav_fresh=True)
+    assert d._suppressed
+    # New maneuver identity clears suppress; Auto needs pre-action
+    nav2 = DummyNav("turn", "right", 40.)
+    cs = DummyCarState(vEgo=7.)
+    auto_tick(d, cs, nav2)
+    assert not d._suppressed
+    assert d.turn_direction == TurnDirection.turnRight
+
+  def test_brake_at_light_then_signal_rearms(self):
+    """Brake while approaching, then signal — blinker rising edge re-arms."""
+    d = self._desire(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., brakePressed=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert not d._suppressed
+    cs.brakePressed = False
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none  # still needs blinker
+    cs.leftBlinker = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_exit_lane_change_auto(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("fork", "slight left", 150.)
+    cs = DummyCarState(vEgo=28.)
+    auto_tick(d, cs, nav)
+    assert d.lane_change_direction == LaneChangeDirection.left
+    assert d.auto_lane_change
+
+  def test_exit_bsm_blocks(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25., rightBlindspot=True)
+    auto_tick(d, cs, nav, blindspot_right=True)
+    assert d.lane_change_direction == LaneChangeDirection.none
+
+  def test_exit_road_edge_blocks(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25.)
+    auto_tick(d, cs, nav, right_edge=True)
+    assert d.lane_change_direction == LaneChangeDirection.none
+
+  def test_exit_too_slow_no_lc(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=5.)
+    auto_tick(d, cs, nav)
+    assert d.lane_change_direction == LaneChangeDirection.none
+
+  def test_exit_bearing_completion_clears_turn(self):
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    geom = fallback_geometry(NavManeuverKind.TURN, "right")
+    cs = DummyCarState(vEgo=7.)
+    # Not yet complete — wait out pre-action
+    auto_tick(d, cs, nav, geometry=geom, turn_heading_rad=0.1)
+    assert d.turn_direction == TurnDirection.turnRight
+    assert not d.turn_complete
+    # Sweep past completion fraction
+    d.update(cs, True, nav, nav_fresh=True, geometry=geom,
+             turn_heading_rad=EXIT_BEARING_COMPLETE_FRAC * geom.exit_bearing_delta_rad + 0.05)
+    assert d.turn_complete
+    assert d.turn_direction == TurnDirection.none
+
+  def test_live_route_geometry_drives_exit_bearing(self):
+    """modeld passes cached navRoute geometry so exit-bearing uses live polyline, not fallback."""
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    route, lon, lat, dist = _polyline_right_angle()
+    live = analyze_route_geometry(route, lon, lat, dist)
+    assert live.valid and live.from_route
+    cs = DummyCarState(vEgo=7.)
+    auto_tick(d, cs, nav, geometry=live, turn_heading_rad=0.05)
+    assert d.geometry_from_route
+    assert d.exit_bearing_delta_rad == live.exit_bearing_delta_rad
+    assert d.turn_direction == TurnDirection.turnRight
+    # Complete against the live angle (not the 90° fallback)
+    d.update(cs, True, nav, nav_fresh=True, geometry=live,
+             turn_heading_rad=EXIT_BEARING_COMPLETE_FRAC * live.exit_bearing_delta_rad + 0.02)
+    assert d.turn_complete
+    assert d.turn_direction == TurnDirection.none
+
+
+class TestNavDesireHelperIntegration(OpenpilotTestCase):
+  def _run(self, dh, frames, cs, nav=None, nav_fresh=False, left_edge=False, right_edge=False):
+    out = []
+    for _ in range(frames):
+      dh.update(cs, True, 0.5, left_edge_detected=left_edge, right_edge_detected=right_edge,
+                nav_instruction=nav, nav_fresh=nav_fresh)
+      out.append(dh.desire)
+    return out
+
+  def test_auto_turn_through_desire_helper(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7.)
+    out = self._run(dh, PRE_ACTION_FRAMES + 5, cs, nav=nav, nav_fresh=True)
+    assert out[-1] == log.Desire.turnLeft
+    # First frames are pre-action (no desire yet)
+    assert out[0] == log.Desire.none
+
+  def test_blinker_confirm_turn_needs_blinker(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.lane_turn_controller.enabled = False
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("turn", "right", 40.)
+    assert self._run(dh, 5, DummyCarState(vEgo=7.), nav=nav, nav_fresh=True)[-1] == log.Desire.none
+    assert self._run(dh, 5, DummyCarState(vEgo=7., rightBlinker=True), nav=nav, nav_fresh=True)[-1] == log.Desire.turnRight
+
+  def test_post_turn_cooldown_blocks_nav_turn(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("turn", "right", 40.)
+    self._run(dh, PRE_ACTION_FRAMES + 10, DummyCarState(vEgo=7., steeringAngleDeg=-200.), nav=nav, nav_fresh=True)
+    assert dh.turn_started
+    self._run(dh, 5, DummyCarState(vEgo=7.), nav=None, nav_fresh=False)
+    assert dh.turn_cooldown > 0.
+    out = self._run(dh, PRE_ACTION_FRAMES + 5, DummyCarState(vEgo=7.), nav=nav, nav_fresh=True)
+    assert all(d == log.Desire.none for d in out)
+
+  def test_waiting_at_light_repulse(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.turn_repulse = 10
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("turn", "left", 30.)
+    cs = DummyCarState(vEgo=0.2, steeringAngleDeg=5.)
+    out = self._run(dh, PRE_ACTION_FRAMES + 25, cs, nav=nav, nav_fresh=True)
+    assert log.Desire.turnLeft in out
+    assert log.Desire.none in out
+
+  def test_auto_exit_lc(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.alc.param_read_counter = 1
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25.)
+    out = self._run(dh, PRE_ACTION_FRAMES + 8, cs, nav=nav, nav_fresh=True)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+    assert out[-1] == log.Desire.laneChangeRight
+
+  def test_exit_lc_bsm_blocks_in_helper(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25., rightBlindspot=True)
+    self._run(dh, PRE_ACTION_FRAMES + 8, cs, nav=nav, nav_fresh=True)
+    assert dh.desire == log.Desire.none
+    assert dh.lane_change_state != LaneChangeState.laneChangeStarting
+
+  def test_exit_lc_road_edge_blocks(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25.)
+    self._run(dh, PRE_ACTION_FRAMES + 8, cs, nav=nav, nav_fresh=True, right_edge=True)
+    assert dh.desire == log.Desire.none
+
+  def test_disabled_matches_stock(self):
+    params = Params()
+    params.put_bool("NavGuidedDriving", False)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = False
+    dh.lane_turn_controller.enabled = False
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    nav = DummyNav("turn", "left", 40.)
+    out = self._run(dh, 5, DummyCarState(vEgo=7.), nav=nav, nav_fresh=True)
+    assert all(d == log.Desire.none for d in out)
+
+  def test_exit_bearing_stops_overhold(self):
+    """Once heading sweeps the geometry turn, Auto nav desire clears (no blinker)."""
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.lane_turn_controller.enabled = False  # isolate nav path from stock blinker lane-turn
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    cs = DummyCarState(vEgo=7., steeringAngleDeg=-200.)
+    # 1 Hz navd ticks (advancing distance) + 20 Hz coast — avoids frozen-distance
+    # guard while the Auto pre-action countdown runs.
+    hz1 = max(1, int(round(1.0 / DT_MDL)))
+    for i in range(PRE_ACTION_FRAMES + 10):
+      tick = i // hz1
+      nav = DummyNav("turn", "right", max(12.0, 50.0 - tick * 5.0))
+      dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True,
+                nav_recv_time=100.0 + float(tick))
+    assert dh.desire == log.Desire.turnRight or dh.turn_started
+    # Force exit-bearing past completion
+    dh.turn_heading = math.radians(95.)
+    nav = DummyNav("turn", "right", 8.0)
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True,
+              nav_recv_time=200.0)
+    assert dh.nav_guided.turn_complete
+    assert dh.desire == log.Desire.none
+
+  def test_exit_lc_completes_once_no_chain(self):
+    """After an Auto exit LC finishes, stay off while still inside the exit window."""
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.alc.param_read_counter = 1
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25.)
+
+    # Enter and start the LC (after Auto pre-action)
+    for _ in range(PRE_ACTION_FRAMES + 8):
+      dh.update(cs, True, 0.5, nav_instruction=nav, nav_fresh=True)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+    assert dh.nav_guided.exit_lc_done
+
+    # Finish the LC (low prob after start time)
+    for _ in range(20):
+      dh.update(cs, True, 0.01, nav_instruction=nav, nav_fresh=True)
+    assert dh.lane_change_state == LaneChangeState.off
+    assert dh.nav_guided.exit_lc_done
+
+    # Still inside exit window — must not chain a second LC
+    desires = []
+    for _ in range(30):
+      dh.update(cs, True, 0.5, nav_instruction=nav, nav_fresh=True)
+      desires.append(dh.desire)
+    assert dh.lane_change_state != LaneChangeState.laneChangeStarting
+    assert all(d != log.Desire.laneChangeRight for d in desires)
+    assert dh.nav_guided.lane_change_direction == LaneChangeDirection.none
+
+  def test_blinker_confirm_respects_nudge_alc(self):
+    """blinker-confirm exit LC waits for torque (NUDGE) — does not auto-start."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.alc.param_read_counter = 1
+    nav = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25., rightBlinker=True)
+    for _ in range(15):
+      dh.update(cs, True, 0.5, nav_instruction=nav, nav_fresh=True)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh.desire == log.Desire.none
+    # Steering nudge starts the LC via stock path
+    cs.steeringPressed = True
+    cs.steeringTorque = -1.0
+    for _ in range(5):
+      dh.update(cs, True, 0.5, nav_instruction=nav, nav_fresh=True)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+
+
+class TestFrozenDistance(OpenpilotTestCase):
+  def test_frozen_while_moving(self):
+    tr = FrozenDistanceTracker()
+    assert not tr.update(100.0, v_ego=20.0, dt=DT_MDL)
+    frozen = False
+    for _ in range(int(2.5 / DT_MDL)):
+      if tr.update(100.0, v_ego=20.0, dt=DT_MDL):
+        frozen = True
+        break
+    assert frozen
+
+  def test_not_frozen_when_stopped(self):
+    tr = FrozenDistanceTracker()
+    for _ in range(int(3.0 / DT_MDL)):
+      assert not tr.update(40.0, v_ego=0.1, dt=DT_MDL)
+
+  def test_advancing_distance_clears(self):
+    tr = FrozenDistanceTracker()
+    for i in range(10):
+      assert not tr.update(100.0 - i * 2.0, v_ego=20.0, dt=DT_MDL)
+
+
+def _min_blend_targets(v_cruise, a_ego, nav, scc_v=V_CRUISE_UNSET, scc_m=V_CRUISE_UNSET, sla=V_CRUISE_UNSET):
+  """Mirrors LongitudinalPlannerSP.update_targets source selection without importing acados."""
+  targets = {
+    LongitudinalPlanSource.cruise: (v_cruise, a_ego),
+    LongitudinalPlanSource.sccVision: (scc_v, 0.0),
+    LongitudinalPlanSource.sccMap: (scc_m, 0.0),
+    LongitudinalPlanSource.speedLimitAssist: (sla, 0.0),
+    LongitudinalPlanSource.navGuided: (nav.output_v_target, nav.output_a_target),
+  }
+  source = min(targets, key=lambda k: targets[k][0])
+  return source, targets[source][0], targets[source][1]
+
+
+class TestPlannerNavBlend(OpenpilotTestCase):
+  """Min-blend of navGuided with cruise/SCC sources (same logic as update_targets)."""
+
+  def test_nav_guided_wins_when_slowest(self):
+    enable_nav_guided()
+    nav = NavGuidedSlowdown()
+    nav.enabled = True
+    nav.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    nav.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert nav.is_active
+    source, v_t, a_t = _min_blend_targets(25.0, 0.0, nav)
+    assert source == LongitudinalPlanSource.navGuided
+    assert v_t < 25.0
+    assert a_t >= TARGET_ACCEL_MIN - 1e-6
+
+  def test_long_override_unset_in_blend(self):
+    enable_nav_guided()
+    nav = NavGuidedSlowdown()
+    nav.enabled = True
+    nav.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    nav.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert nav.is_active
+    nav.update(sm, True, True, 20., 0., 25., now=100.0)  # long_override
+    assert nav.output_v_target == V_CRUISE_UNSET
+    source, v_t, _ = _min_blend_targets(25.0, 0.0, nav)
+    assert source == LongitudinalPlanSource.cruise
+    assert v_t == 25.0
+
+  def test_a_cruise_min_relationship(self):
+    """navGuided a_target may be below A_CRUISE_MIN; cruise law stays at -0.5 separately."""
+    # Inline constant — importing longitudinal_planner pulls acados in this env
+    cruise_min = -0.5
+    assert TARGET_ACCEL_MIN < cruise_min
+
+
+class TestHudSlowdownCue(OpenpilotTestCase):
+  def test_turn_with_mph(self):
+    assert nav_guided_slowdown_cue("turn", 15.0 * CV.MPH_TO_MS) == "Slowing for turn · 15 mph"
+
+  def test_exit_with_mph(self):
+    assert nav_guided_slowdown_cue("off ramp", 40.0 * CV.MPH_TO_MS) == "Slowing for exit · 40 mph"
+    assert maneuver_kind_label("fork") == "exit"
+    assert maneuver_kind_label("exit") == "exit"
+
+  def test_metric_kmh(self):
+    # 15 mph ≈ 24 km/h
+    cue = nav_guided_slowdown_cue("turn", 15.0 * CV.MPH_TO_MS, is_metric=True)
+    assert cue.startswith("Slowing for turn · ")
+    assert cue.endswith(" km/h")
+
+  def test_no_speed_omits_target(self):
+    assert nav_guided_slowdown_cue("turn", 0.0) == "Slowing for turn"
+
+
+class TestDeadReckonedDistance(OpenpilotTestCase):
+  """20 Hz coasting between 1 Hz navd ticks + smooth re-anchor."""
+
+  def test_coasts_between_ticks_at_highway_speed(self):
+    """At 70 mph (~31.3 m/s), 1 s of coasting closes ~31 m — the gap between navd ticks."""
+    dr = DeadReckonedDistance()
+    v = 70.0 * CV.MPH_TO_MS
+    d, is_tick = dr.update(200.0, v, DT_MDL, recv_time=1.0)
+    assert is_tick
+    assert abs(d - 200.0) < 1e-6
+
+    # 19 more 20 Hz frames with the same recv_time → pure coast
+    for _ in range(19):
+      d, is_tick = dr.update(200.0, v, DT_MDL, recv_time=1.0)
+      assert not is_tick
+    expected = 200.0 - v * DT_MDL * 19
+    assert abs(d - expected) < 1e-3
+    assert d > 0.0
+    assert dr.coast_frames == 19
+    assert dr.raw_ticks == 1
+
+  def test_smooth_reanchor_on_fresh_tick(self):
+    dr = DeadReckonedDistance()
+    v = 30.0
+    d0, _ = dr.update(100.0, v, DT_MDL, recv_time=1.0)
+    # Coast a few frames
+    for _ in range(5):
+      dr.update(100.0, v, DT_MDL, recv_time=1.0)
+    coasted = dr.estimated
+    assert coasted is not None and coasted < 100.0
+    # Fresh navd tick with a small GPS correction → snap (within REANCHOR_SNAP_EPS)
+    raw_new = coasted - v * 0.1  # roughly where we expect to be
+    d1, is_tick = dr.update(raw_new, v, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert abs(d1 - raw_new) < 1e-6
+
+  def test_reanchor_rate_limits_large_jump(self):
+    dr = DeadReckonedDistance()
+    dr.update(100.0, 20.0, DT_MDL, recv_time=1.0)
+    for _ in range(3):
+      dr.update(100.0, 20.0, DT_MDL, recv_time=1.0)
+    before = dr.estimated
+    assert before is not None and before < 100.0
+    # Huge GPS jump upward — must not snap the full amount in one frame
+    d, is_tick = dr.update(200.0, 20.0, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert d < 200.0
+    assert d > before  # progressed toward raw
+    assert d <= before + 20.0  # rate-limited step from pre-jump estimate
+
+  def test_clamps_at_zero(self):
+    dr = DeadReckonedDistance()
+    dr.update(2.0, 30.0, DT_MDL, recv_time=1.0)
+    for _ in range(20):
+      d, _ = dr.update(2.0, 30.0, DT_MDL, recv_time=1.0)
+    assert d == 0.0
+
+  def test_frozen_guard_uses_raw_ticks_only(self):
+    """Coasted estimates must NOT feed FrozenDistanceTracker — only raw navd ticks."""
+    tr = FrozenDistanceTracker()
+    dr = DeadReckonedDistance()
+    v = 20.0
+    # Simulate healthy 1 Hz navd: raw advances each second, 20 Hz coast in between
+    raw = 200.0
+    recv = 1.0
+    now = 0.0
+    frozen = False
+    for sec in range(5):
+      # Fresh tick
+      d, is_tick = dr.update(raw, v, DT_MDL, recv_time=recv)
+      assert is_tick
+      if tr.update(raw, v, 1.0):  # ~1 s between raw ticks
+        frozen = True
+        break
+      # 19 coast frames — tracker must NOT be called with coasted values
+      for _ in range(19):
+        now += DT_MDL
+        d, is_tick = dr.update(raw, v, DT_MDL, recv_time=recv)
+        assert not is_tick
+      raw = max(0.0, raw - v * 1.0)
+      recv += 1.0
+    assert not frozen
+    assert dr.raw_ticks == 5
+
+  def test_frozen_still_trips_on_stuck_raw(self):
+    """Identical raw distance for >2 s of navd ticks still fails safe."""
+    tr = FrozenDistanceTracker()
+    dr = DeadReckonedDistance()
+    v = 20.0
+    frozen = False
+    for sec in range(5):
+      recv = float(sec + 1)
+      dr.update(90.0, v, DT_MDL, recv_time=recv)
+      if tr.update(90.0, v, 1.0):
+        frozen = True
+        break
+      for _ in range(19):
+        dr.update(90.0, v, DT_MDL, recv_time=recv)
+    assert frozen
+
+
+class TestRoutePolylineCache(OpenpilotTestCase):
+  def test_cache_hit_identical_geometry(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    cache = RoutePolylineCache()
+    g1 = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=10.0)
+    assert g1.valid and g1.from_route
+    assert cache.builds == 1
+    assert cache.misses == 1
+    assert cache.hits == 0
+
+    g2 = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=10.0)
+    assert cache.builds == 1  # no rebuild
+    assert cache.hits == 1
+    assert abs(g1.turn_angle_deg - g2.turn_angle_deg) < 1e-9
+    assert abs(g1.curvature - g2.curvature) < 1e-12
+    assert abs(g1.apex_offset_m - g2.apex_offset_m) < 1e-12
+
+  def test_reroute_invalidates_cache(self):
+    route_a, lon, lat, dist = _polyline_right_angle()
+    route_b, _, _, _ = _polyline_gentle_fork(35.0)
+    cache = RoutePolylineCache()
+    analyze_route_geometry(route_a, lon, lat, dist, cache=cache, recv_time=1.0)
+    assert cache.builds == 1
+    # Same recv_time but different geometry → miss + rebuild
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=1.0)
+    assert cache.builds == 2
+    # New recv_time on same geometry → also rebuild (fingerprint includes recv_time)
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=2.0)
+    assert cache.builds == 3
+    # Identical fingerprint → hit
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=2.0)
+    assert cache.builds == 3
+    assert cache.hits >= 1
+
+  def test_uncached_matches_cached(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    g_direct = analyze_route_geometry(route, lon, lat, dist)
+    cache = RoutePolylineCache()
+    g_cached = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=0.0)
+    assert g_direct.valid and g_cached.valid
+    assert abs(g_direct.turn_angle_deg - g_cached.turn_angle_deg) < 0.5
+    assert abs(g_direct.curvature - g_cached.curvature) < 0.01
+
+
+class TestDisabledHotPath(OpenpilotTestCase):
+  def test_desire_disabled_is_noop(self):
+    params = Params()
+    params.put_bool("NavGuidedDriving", False)
+    d = NavGuidedDesire()
+    d.enabled = False
+    d.frame = 1
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., leftBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert d.lane_change_direction == LaneChangeDirection.none
+    assert d.estimated_distance is None
+    assert d._distance.raw_ticks == 0
+
+  def test_slowdown_disabled_is_noop(self):
+    params = Params()
+    params.put_bool("NavGuidedDriving", False)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = False
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+    assert ctrl._distance.raw_ticks == 0
+    assert ctrl._route_cache.builds == 0
+
+  def test_slowdown_dead_reckons_between_1hz_ticks(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v = 70.0 * CV.MPH_TO_MS
+    sm = FakeSM(DummyNav("turn", "right", 200.), recv_time=100.0,
+                car_state=DummyCarState(vEgo=v))
+    ctrl.update(sm, True, False, v, 0., 35., now=100.0)
+    assert ctrl.is_active
+    d0 = ctrl.maneuver_distance
+    # Same recv_time for subsequent 20 Hz frames → coast
+    for _ in range(10):
+      ctrl.update(sm, True, False, v, 0., 35., now=100.0)
+    assert ctrl.maneuver_distance < d0
+    assert abs((d0 - ctrl.maneuver_distance) - v * DT_MDL * 10) < 0.05
+    assert ctrl._distance.raw_ticks == 1
+    assert ctrl._distance.coast_frames == 10
+
+
+class TestNavGuidedBench(OpenpilotTestCase):
+  """Micro-benchmark of the 20 Hz slowdown update path (cache + dead-reckon)."""
+
+  def test_update_path_timing(self):
+    enable_nav_guided()
+    route, lon, lat, dist = _polyline_right_angle()
+
+    class RouteSM(FakeSM):
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        import time as _t
+        mono = _t.monotonic()
+        self.seen["navRoute"] = True
+        self.valid["navRoute"] = True
+        self.recv_time["navRoute"] = mono
+        self.seen["gpsLocation"] = True
+        self.valid["gpsLocation"] = True
+        self.recv_time["gpsLocation"] = mono
+        self.logMonoTime = {"gpsLocation": int(mono * 1e9), "gpsLocationExternal": 0,
+                            "navInstruction": int(mono * 1e9), "navRoute": int(mono * 1e9)}
+        self._route = route
+        self._lon = lon
+        self._lat = lat
+        # Keep navInstruction recv_time fresh relative to wall clock for nav_instruction_fresh
+        self.recv_time["navInstruction"] = mono
+
+      def __getitem__(self, key):
+        if key == "navRoute":
+          class C:
+            def __init__(self, longitude, latitude):
+              self.longitude = longitude
+              self.latitude = latitude
+          return type("NR", (), {"coordinates": [C(float(p[0]), float(p[1])) for p in self._route]})()
+        if key == "gpsLocation":
+          return type("GPS", (), {"longitude": self._lon, "latitude": self._lat, "hasFix": True})()
+        return super().__getitem__(key)
+
+    import time as _time
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v = 25.0
+    sm = RouteSM(DummyNav("turn", "right", dist), recv_time=0.0,
+                 car_state=DummyCarState(vEgo=v))
+    # recv_time overwritten in RouteSM.__init__ to monotonic
+
+    # Warm-up (includes first cache build)
+    for _ in range(5):
+      ctrl.update(sm, True, False, v, 0., 30., now=_time.monotonic())
+
+    builds_after_warmup = ctrl._route_cache.builds
+    hits_before = ctrl._route_cache.hits
+    assert builds_after_warmup >= 1, "expected route cache to build when GPS+navRoute present"
+
+    n = 200
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      ctrl.update(sm, True, False, v, 0., 30., now=_time.monotonic())
+    elapsed = _time.perf_counter() - t0
+    per_frame_us = (elapsed / n) * 1e6
+
+    # Cache must stay warm — no rebuilds during the timed loop
+    assert ctrl._route_cache.builds == builds_after_warmup
+    assert ctrl._route_cache.hits > hits_before
+    # Well inside the 50 ms Jetlink frame budget (report in PR; assert soft ceiling)
+    assert per_frame_us < 5000.0, f"per-frame {per_frame_us:.1f} µs exceeds 5 ms soft budget"
+    print(f"\nnav_guided 20 Hz update: {per_frame_us:.1f} µs/frame "
+          f"(cache hits={ctrl._route_cache.hits}, builds={ctrl._route_cache.builds})")
+
+  def test_uncached_vs_cached_microbench(self):
+    """Before/after style: rebuild-every-frame vs warm cache on analyze_route_geometry."""
+    import time as _time
+    route, lon, lat, dist = _polyline_right_angle()
+    n = 100
+
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      analyze_route_geometry(route, lon, lat, dist)  # no cache → rebuild each call
+    uncached_us = (_time.perf_counter() - t0) / n * 1e6
+
+    cache = RoutePolylineCache()
+    # Prime
+    analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=1.0)
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=1.0)
+    cached_us = (_time.perf_counter() - t0) / n * 1e6
+
+    print(f"\nanalyze_route_geometry: uncached={uncached_us:.1f} µs/call, "
+          f"cached={cached_us:.1f} µs/call, speedup={uncached_us / max(cached_us, 1e-9):.1f}x")
+    assert cache.builds == 1
+    assert cache.hits == n
+    assert cached_us < uncached_us
+
+
+class TestPreActionCountdown(OpenpilotTestCase):
+  def test_duration_in_band(self):
+    assert PRE_ACTION_MIN_S <= PRE_ACTION_S <= PRE_ACTION_MAX_S
+
+  def test_chime_edge_once_then_ready(self):
+    c = PreActionCountdown(duration_s=PRE_ACTION_S)
+    assert not c.update(True, DT_MDL)
+    assert c.chime_edge
+    assert c.active
+    chimed = 1
+    frames = 0
+    while not c.ready:
+      c.update(True, DT_MDL)
+      if c.chime_edge:
+        chimed += 1
+      frames += 1
+      assert frames < 100
+    assert chimed == 1
+    assert c.update(True, DT_MDL)  # stays ready
+    assert PRE_ACTION_MIN_S - 0.05 <= frames * DT_MDL <= PRE_ACTION_MAX_S + 0.05
+
+  def test_reset_on_cancel(self):
+    c = PreActionCountdown()
+    c.update(True, DT_MDL)
+    assert c.active
+    c.update(False, DT_MDL)
+    assert not c.active and not c.ready and c.remaining_s == 0.0
+
+
+class TestAutoPreActionDesire(OpenpilotTestCase):
+  def test_brake_cancels_countdown_instantly(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.AUTO
+    d.frame = 1
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7.)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.pre_action_active or d.chime_request
+    cs.brakePressed = True
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert not d.pre_action_active
+    assert d.pre_action_s == 0.0
+
+  def test_blinker_confirm_never_counts(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d.frame = 1
+    nav = DummyNav("turn", "right", 40.)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnRight
+    assert not d.pre_action_active
+    assert d.pre_action_s == 0.0
+
+  def test_pre_action_cue_copy(self):
+    cue = nav_guided_pre_action_cue(1, 1.7, maneuver_kind=1)
+    assert "turn" in cue and "1.7" in cue
+    cue_exit = nav_guided_pre_action_cue(-1, 0.0, maneuver_kind=2)
+    assert "exit" in cue_exit and "left" in cue_exit
+
+
+class TestSlowdownPreActionHud(OpenpilotTestCase):
+  def test_about_to_fire_and_chime_during_countdown(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.trigger_mode = NavGuidedTriggerMode.AUTO
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 40.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=8.))
+    ctrl.update(sm, True, False, 8., 0., 20., now=100.0)
+    assert ctrl.about_to_fire
+    assert ctrl.chime_request
+    assert ctrl.pre_action_s > 0.0
+    assert ctrl.maneuver_kind == int(NavManeuverKind.TURN)
+    # Subsequent frame: still counting, no second chime
+    ctrl.update(sm, True, False, 8., 0., 20., now=100.0)
+    assert ctrl.about_to_fire
+    assert not ctrl.chime_request
+    assert 0.0 < ctrl.pre_action_s < PRE_ACTION_S
+
+
+class TestNavGuidedCerealTelemetry(OpenpilotTestCase):
+  def test_nav_guided_schema_has_pre_action_fields(self):
+    ng = custom.LongitudinalPlanSP.NavGuided
+    fields = set(ng.schema.fields.keys())
+    for name in ("preActionS", "turnAngleDeg", "maneuverKind", "geometryValid",
+                 "awaitingConfirm", "aboutToFire", "targetSpeed"):
+      assert name in fields, name
+
+  def test_slim_includes_nav_guided_back_compat(self):
+    from openpilot.system.webrtc import opview_slim
+    ev = log.Event.new_message()
+    plan = ev.init("longitudinalPlanSP")
+    ng = plan.navGuided
+    ng.enabled = True
+    ng.active = True
+    ng.awaitingConfirm = False
+    ng.aboutToFire = True
+    ng.maneuverDirection = 1
+    ng.maneuverDistance = 42.5
+    ng.targetSpeed = 6.7
+    ng.preActionS = 1.6
+    ng.turnAngleDeg = 88.0
+    ng.maneuverKind = 1
+    ng.geometryValid = True
+    out = opview_slim.slim("longitudinalPlanSP", ev.as_reader().longitudinalPlanSP)
+    assert "navGuided" in out
+    assert out["navGuided"]["preActionS"] == 1.6
+    assert out["navGuided"]["turnAngleDeg"] == 88.0
+    assert out["navGuided"]["geometryValid"] is True
+    # Unknown-key tolerant: dropping new fields still JSON-serializes
+    slim_old = {k: v for k, v in out["navGuided"].items()
+                if k not in ("preActionS", "turnAngleDeg", "maneuverKind", "geometryValid")}
+    import json as _json
+    _json.dumps(slim_old)
+
+
+class TestNavGuidedReplayHarness(OpenpilotTestCase):
+  def test_synthetic_scenarios_end_to_end(self):
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    from openpilot.tools.nav_guided_replay import run_all_synthetic, SCENARIOS
+    assert set(SCENARIOS) >= {"turn90", "turn_urban", "exit75", "stale_nav", "brake_tap"}
+    results = run_all_synthetic()
+    assert len(results) == len(SCENARIOS)
+    failed = [r for r in results if not r.ok]
+    assert not failed, [r.summary() for r in failed]
+    turn = next(r for r in results if r.name == "turn90")
+    assert turn.peak_decel <= -0.5
+    assert turn.blend_sources.get("navGuided", 0) > 0
+    urban = next(r for r in results if r.name == "turn_urban")
+    assert urban.pre_action_chime_t is not None
+    assert urban.desire_rising_edge_t is not None
+    assert PRE_ACTION_MIN_S - 0.15 <= urban.pre_action_duration_s <= PRE_ACTION_MAX_S + 0.15
+    exit75 = next(r for r in results if r.name == "exit75")
+    assert exit75.blend_sources.get("navGuided", 0) > 0 or exit75.blend_sources.get("sccVision", 0) > 0
+    assert exit75.pre_action_chime_t is not None
+    assert exit75.desire_rising_edge_t is not None
+
+  def test_segment_select_demo(self):
+    from openpilot.tools.r1s_segment_select import demo_segments
+    catalog = demo_segments(n=24, holdout_frac=0.2, seed=1)
+    assert catalog["fingerprint"] == "RIVIAN_R1"
+    assert catalog["n_train"] + catalog["n_holdout"] == 24
+    assert catalog["n_holdout"] >= 1
+
+
+class TestRoundabout(OpenpilotTestCase):
+  def test_sparse_geometry_fallback_speed(self):
+    geom = fallback_geometry(NavManeuverKind.ROUNDABOUT, "right")
+    assert geom.valid and not geom.from_route
+    v = target_speed_from_geometry(NavManeuverKind.ROUNDABOUT, geom, "right")
+    assert abs(v - FALLBACK_ROUNDABOUT_DEFAULT) < 1e-6 or v <= ROUNDABOUT_SPEED_MAX
+    mph = v * CV.MS_TO_MPH
+    assert 12.0 - 0.5 <= mph <= 15.0 + 0.5
+
+  def test_roundabout_desire_fires_late_not_premature(self):
+    """Far from the island: no turn desire. Close in: blinker-confirm fires."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    cs = DummyCarState(vEgo=7., rightBlinker=True)
+
+    d_far = NavGuidedDesire()
+    d_far.enabled = True
+    d_far.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d_far.frame = 1
+    # 80 m out — outside late roundabout window (≤55 / ≤40 for entry)
+    d_far.update(cs, True, DummyNav("roundabout", "right", 80.), nav_fresh=True)
+    assert d_far.turn_direction == TurnDirection.none
+
+    # Fresh controller at 28 m (inside entry cap) → fire
+    d_near = NavGuidedDesire()
+    d_near.enabled = True
+    d_near.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d_near.frame = 1
+    d_near.update(cs, True, DummyNav("roundabout", "right", 28.), nav_fresh=True)
+    assert d_near.turn_direction == TurnDirection.turnRight
+
+  def test_exit_roundabout_in_window(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d.frame = 1
+    nav = DummyNav("exit roundabout", "left", 35.)
+    cs = DummyCarState(vEgo=7., leftBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.turnLeft
+
+  def test_roundabout_respects_bsm_and_edge(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.frame = 1
+    nav = DummyNav("roundabout turn", "right", 25.)
+    cs_bsm = DummyCarState(vEgo=7., rightBlinker=True, rightBlindspot=True)
+    d.update(cs_bsm, True, nav, nav_fresh=True, blindspot_right=True)
+    assert d.turn_direction == TurnDirection.none
+    cs_edge = DummyCarState(vEgo=7., rightBlinker=True)
+    d.update(cs_edge, True, nav, nav_fresh=True, right_edge=True)
+    assert d.turn_direction == TurnDirection.none
+
+  def test_roundabout_slowdown_active(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("roundabout", "right", 80.), recv_time=50.0,
+                car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm, True, False, 18., 0., 25., now=51.0)
+    assert ctrl.is_active
+    assert ctrl.maneuver_kind == int(NavManeuverKind.ROUNDABOUT)
+    assert ctrl.target_speed <= ROUNDABOUT_SPEED_MAX + 1e-3
+    assert ctrl.output_v_target < 18.0
+
+
+class TestChainedManeuvers(OpenpilotTestCase):
+  def test_next_chained_maneuver_gap_window(self):
+    current = parse_nav_maneuver("off ramp", "right", 100.)
+    all_m = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 175., "type": "turn", "modifier": "right"},  # gap 75 → chain
+      {"distance": 400., "type": "turn", "modifier": "left"},   # too far
+    ]
+    nxt = next_chained_maneuver(all_m, current)
+    assert nxt is not None
+    assert nxt.kind == NavManeuverKind.TURN
+    assert abs(nxt.distance - 175.) < 1e-6
+
+    # Gap too small
+    all_near = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 120., "type": "turn", "modifier": "right"},
+    ]
+    assert next_chained_maneuver(all_near, current) is None
+
+    # Gap too large
+    all_far = [
+      {"distance": 100., "type": "off ramp", "modifier": "right"},
+      {"distance": 250., "type": "turn", "modifier": "right"},
+    ]
+    assert next_chained_maneuver(all_far, current) is None
+
+  def test_chain_includes_roundabout(self):
+    current = parse_nav_maneuver("off ramp", "right", 90.)
+    all_m = [
+      {"distance": 90., "type": "off ramp", "modifier": "right"},
+      {"distance": 160., "type": "roundabout", "modifier": "right"},
+    ]
+    nxt = next_chained_maneuver(all_m, current)
+    assert nxt is not None and nxt.kind == NavManeuverKind.ROUNDABOUT
+
+  def test_chained_exit_keeps_monotonic_speed_envelope(self):
+    """Off-ramp with an immediate turn: no mid-junction accel toward cruise."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    all_m = [
+      type("M", (), {"distance": 90., "type": "off ramp", "modifier": "right"})(),
+      type("M", (), {"distance": 160., "type": "turn", "modifier": "right"})(),
+    ]
+    nav = DummyNav("off ramp", "right", 90., allManeuvers=all_m)
+    sm = FakeSM(nav, recv_time=10.0, car_state=DummyCarState(vEgo=28.))
+    # Drive through the exit approach while chained turn sits ~70 m beyond
+    targets = []
+    maneuver_targets = []
+    for i in range(40):
+      dist = max(5.0, 90.0 - i * 2.0)
+      nav.maneuverDistance = dist
+      # Keep absolute follow-up distance consistent with shrinking gap
+      all_m[0].distance = dist
+      all_m[1].distance = dist + 70.0
+      sm.recv_time["navInstruction"] = 10.0 + i * 0.05
+      ctrl.update(sm, True, False, 28.0 - i * 0.15, -0.3, 35., now=11.0 + i * 0.05)
+      if ctrl.is_active and ctrl.output_v_target < V_CRUISE_UNSET - 1.0:
+        targets.append(ctrl.output_v_target)
+        maneuver_targets.append(ctrl.target_speed)
+
+    assert len(targets) >= 8
+    # Monotonic non-increasing projected envelope (allow tiny float noise)
+    for a, b in zip(targets, targets[1:]):
+      assert b <= a + 0.35, (a, b, targets)
+    # Chained turn dominates: maneuver target stays at turn speed, not exit gentle floor
+    assert max(maneuver_targets) < 25.0 * CV.MPH_TO_MS
+    assert max(maneuver_targets) < EXIT_GENTLE_FLOOR - 1.0
+    # Never soft-release / climb back toward cruise while the chain is live
+    assert all(t < 35.0 for t in targets)
+
+  def test_exit_lc_to_turn_clears_latch(self):
+    """After exit LC completes, following turn desire is not blocked by exit latch."""
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.alc.param_read_counter = 1
+
+    # Complete an exit LC
+    nav_exit = DummyNav("off ramp", "right", 120.)
+    cs = DummyCarState(vEgo=25., rightBlinker=True, steeringPressed=True, steeringTorque=-1.0)
+    for _ in range(20):
+      dh.update(cs, True, 0.5, nav_instruction=nav_exit, nav_fresh=True)
+    assert dh.nav_guided.exit_lc_done
+
+    # Nav advances to an immediate right turn — latch must clear
+    # vEgo under LaneTurnValue (20 mph) so turn speed gate passes
+    nav_turn = DummyNav("turn", "right", 40.)
+    cs_turn = DummyCarState(vEgo=7., rightBlinker=True)
+    for _ in range(8):
+      dh.update(cs_turn, True, 0., nav_instruction=nav_turn, nav_fresh=True)
+    assert not dh.nav_guided.exit_lc_done
+    assert dh.nav_guided.turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+
+  def test_post_turn_cooldown_still_blocks_phantom_driveway(self):
+    """5 s post-turn cooldown still suppresses an adjacent driveway blinker after a chain."""
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.AUTO
+    dh.nav_guided.frame = 1
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    dh.lane_turn_controller.enabled = False
+    nav = DummyNav("turn", "right", 40.)
+    # Complete a turn (steering deep enough to latch started)
+    for _ in range(PRE_ACTION_FRAMES + 10):
+      dh.update(DummyCarState(vEgo=7., steeringAngleDeg=-200.), True, 0.,
+                nav_instruction=nav, nav_fresh=True)
+    assert dh.turn_started
+    # Blinker / nav drop → cooldown arms
+    for _ in range(5):
+      dh.update(DummyCarState(vEgo=7.), True, 0., nav_instruction=None, nav_fresh=False)
+    assert dh.turn_cooldown > 0.
+    # New turn signal during cooldown must not fire (phantom driveway)
+    out = []
+    for _ in range(PRE_ACTION_FRAMES + 5):
+      dh.update(DummyCarState(vEgo=7.), True, 0., nav_instruction=nav, nav_fresh=True)
+      out.append(dh.desire)
+    assert all(d == log.Desire.none for d in out)

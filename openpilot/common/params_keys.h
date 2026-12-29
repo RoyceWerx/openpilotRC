@@ -149,6 +149,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"InitialCruiseSpeedKph", {PERSISTENT, INT, "40"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
+    {"NavGuidedDriving", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"NavGuidedTriggerMode", {PERSISTENT | BACKUP, INT, "0"}},  // 0 = blinker-confirm (default), 1 = Auto
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Pairing", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_UploadsIgnored", {CLEAR_ON_MANAGER_START, JSON}},

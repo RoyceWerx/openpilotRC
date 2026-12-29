@@ -113,3 +113,78 @@ def test_nav_instruction():
   out = opview_slim.slim("navInstruction", _reader("navInstruction", build))
   assert out["maneuverPrimaryText"] == "Main St" and out["maneuverDistance"] == 152.457
   assert out["allManeuvers"] == [{"distance": 152.457, "type": "turn", "modifier": "left"}]
+
+
+def test_model_v2_includes_jetlink_health_fields():
+  def build(m):
+    m.big = True
+    m.modelExecutionTime = 0.0214
+    m.frameDropPerc = 1.25
+    m.position.x = [1.0]
+  out = opview_slim.slim("modelV2", _reader("modelV2", build))
+  assert out["big"] is True
+  assert out["modelExecutionTime"] == 0.021
+  assert out["frameDropPerc"] == 1.25
+  # Legacy fields still present — older APKs keep working
+  assert "position" in out
+
+
+def test_jetlink_telemetry_big_active_springbock():
+  class FakeModel:
+    big = True
+    modelExecutionTime = 0.02137
+    frameDropPerc = 0.5
+
+  out = opview_slim.jetlink_telemetry(
+    FakeModel(),
+    big_model_name="Springbock Model",
+    fallback_model_name="Chronos",
+    link_on=True,
+  )
+  assert out["bigActive"] is True
+  assert out["fallbackActive"] is False
+  assert out["modelName"] == "Springbock"
+  assert out["transport"] == "usb3"
+  assert out["frameTimeMs"] == 21.4
+  assert out["drops"] == 0.5
+  import json
+  json.dumps(out)
+
+
+def test_jetlink_telemetry_chronos_fallback():
+  class FakeModel:
+    big = False
+    modelExecutionTime = 0.012
+    frameDropPerc = 0.0
+
+  out = opview_slim.jetlink_telemetry(
+    FakeModel(),
+    big_model_name="Springbock Model",
+    fallback_model_name="Chronos",
+    link_on=True,
+  )
+  assert out["bigActive"] is False
+  assert out["fallbackActive"] is True
+  assert out["modelName"] == "Chronos"
+  assert out["transport"] == ""
+  assert out["frameTimeMs"] == 12.0
+
+
+def test_jetlink_telemetry_missing_model_safe_defaults():
+  out = opview_slim.jetlink_telemetry(None, link_on=False)
+  assert out["bigActive"] is False
+  assert out["fallbackActive"] is True
+  assert out["modelName"] == opview_slim.JETLINK_FALLBACK_MODEL_DEFAULT
+  assert out["frameTimeMs"] == 0.0
+  assert out["drops"] == 0.0
+  assert out["transport"] == ""
+  # Backward-compatible: dropping any new key still serializes
+  slim_old = {k: v for k, v in out.items() if k not in ("transport", "drops")}
+  import json
+  json.dumps(slim_old)
+
+
+def test_jetlink_slim_service_passthrough():
+  data = opview_slim.jetlink_telemetry(None)
+  assert opview_slim.slim("jetlink", data) == data
+  assert opview_slim.min_gap_s("jetlink") > 0.

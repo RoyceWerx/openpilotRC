@@ -14,6 +14,10 @@ ahead when it bends further toward the signalled side than the action.
 - The plan curvature is low-passed (TURN_PLAN_SMOOTH_TAU): read raw it jumps frame to frame and the wheel wobbles.
 - Right turns are capped at TURN_RIGHT_MAX_RATIO x the action (not below TURN_RIGHT_MIN_CAP): on route 000000b3
   right turns ran 1.5-1.9x the model and clipped the curb (rear wheels track inside); left turns keep the full plan.
+- When navRoute turn angle is available (NavGuidedDriving), the right-turn curb cap scales smoothly by
+  severity: tight ≥80° urban corners get a tighter cap; sweeping 35–55° rural turns get a looser one so
+  the 3.45 m R1S wheelbase neither clips the inside curb nor swings wide on exit. Missing/stale geometry
+  keeps stock TURN_RIGHT_MAX_RATIO (identical to EVPilot without nav-guided).
 - Only on the way in: once the action unwinds below TURN_EXIT_FRACTION of its peak, following fades out and the
   action steers the exit. Route 000000b4: the plan (smoothed, with the turn desire still on) stayed above
   TURN_RIGHT_MIN_CAP while the action straightened, so the wheel held ~-250 deg after the turn until the driver took over.
@@ -24,6 +28,8 @@ with the plan followed, the request already exceeded the EPAS angle envelope at 
 
 Curvature sign: positive = right (controls steer from -desired_curvature).
 """
+import math
+
 import numpy as np
 
 from openpilot.cereal import custom
@@ -44,6 +50,62 @@ TURN_RIGHT_MIN_CAP = 0.08          # 1/m ...but always allow up to this, so a la
 TURN_EXIT_FRACTION = 0.8           # once the action falls below this share of its peak in the turn, the turn is unwinding...
 TURN_EXIT_MIN_PEAK = 0.04          # 1/m ...(only for a real turn: peak tighter than ~25 m radius)
 TURN_EXIT_RATE = 4.0               # follow-the-plan fades out at this rate once unwinding (1 -> 0 in 0.25 s)
+
+# Angle-aware right-turn curb cap (R1S Gen 1, 3.45 m wheelbase). Stock ratio is the mid/nominal point.
+TURN_ANGLE_TIGHT_DEG = 80.0        # ≥ this: urban curb-clip risk → tighter plan follow
+TURN_ANGLE_GENTLE_DEG = 45.0       # ≤ this: sweeping rural / highway fork → allow more plan
+TURN_RIGHT_RATIO_TIGHT = 1.15
+TURN_RIGHT_RATIO_GENTLE = 1.45
+
+# Mild offtrack boost on sharp geometry so the rear axle doesn't cut inside as hard
+OFFTRACK_ANGLE_TIGHT_SCALE = 1.25
+OFFTRACK_ANGLE_GENTLE_SCALE = 0.90
+
+
+def right_turn_cap_ratio(abs_turn_angle_deg: float | None) -> float:
+  """Scale the right-turn plan-follow cap by navRoute turn severity.
+
+  None / non-finite / ≤0 → stock TURN_RIGHT_MAX_RATIO (fail-safe identical to EVPilot).
+  Tight ≥80° → TURN_RIGHT_RATIO_TIGHT; gentle ≤45° → TURN_RIGHT_RATIO_GENTLE; linear between.
+  """
+  if abs_turn_angle_deg is None:
+    return TURN_RIGHT_MAX_RATIO
+  try:
+    angle = float(abs_turn_angle_deg)
+  except (TypeError, ValueError):
+    return TURN_RIGHT_MAX_RATIO
+  if not math.isfinite(angle) or angle <= 0.0:
+    return TURN_RIGHT_MAX_RATIO
+  if angle >= TURN_ANGLE_TIGHT_DEG:
+    return TURN_RIGHT_RATIO_TIGHT
+  if angle <= TURN_ANGLE_GENTLE_DEG:
+    return TURN_RIGHT_RATIO_GENTLE
+  # Interpolate gentle → nominal → tight across [45, 80]
+  # At 90° nominal historically matched TURN_RIGHT_MAX_RATIO; pin mid-band to stock.
+  mid = 0.5 * (TURN_ANGLE_GENTLE_DEG + TURN_ANGLE_TIGHT_DEG)  # 62.5°
+  if angle <= mid:
+    return float(np.interp(angle, [TURN_ANGLE_GENTLE_DEG, mid],
+                           [TURN_RIGHT_RATIO_GENTLE, TURN_RIGHT_MAX_RATIO]))
+  return float(np.interp(angle, [mid, TURN_ANGLE_TIGHT_DEG],
+                         [TURN_RIGHT_MAX_RATIO, TURN_RIGHT_RATIO_TIGHT]))
+
+
+def offtrack_gain_scale(abs_turn_angle_deg: float | None) -> float:
+  """Scale Rivian offtrack compensation by turn severity. 1.0 = stock when angle unknown."""
+  if abs_turn_angle_deg is None:
+    return 1.0
+  try:
+    angle = float(abs_turn_angle_deg)
+  except (TypeError, ValueError):
+    return 1.0
+  if not math.isfinite(angle) or angle <= 0.0:
+    return 1.0
+  if angle >= TURN_ANGLE_TIGHT_DEG:
+    return OFFTRACK_ANGLE_TIGHT_SCALE
+  if angle <= TURN_ANGLE_GENTLE_DEG:
+    return OFFTRACK_ANGLE_GENTLE_SCALE
+  return float(np.interp(angle, [TURN_ANGLE_GENTLE_DEG, TURN_ANGLE_TIGHT_DEG],
+                         [OFFTRACK_ANGLE_GENTLE_SCALE, OFFTRACK_ANGLE_TIGHT_SCALE]))
 
 
 def plan_curvature(t, yaw_rate, vel_x, lead: float = TURN_PLAN_LEAD) -> float | None:
@@ -88,7 +150,9 @@ class LaneTurnGain:
       self.plan_k += DT_CTRL / (TURN_PLAN_SMOOTH_TAU + DT_CTRL) * (plan_k - self.plan_k)
     return self.plan_k
 
-  def update(self, curvature: float, v_ego: float, turn_direction, active: bool, plan_k: float | None = None) -> float:
+  def update(self, curvature: float, v_ego: float, turn_direction, active: bool,
+             plan_k: float | None = None, turn_angle_deg: float | None = None) -> float:
+    """Follow the plan into a turn. `turn_angle_deg` is abs navRoute angle when available."""
     plan_k = self._smooth_plan(plan_k)
     sign = turn_sign(turn_direction) if active else 0.0
     if sign != 0.0 and sign != self.direction:
@@ -119,7 +183,8 @@ class LaneTurnGain:
       if p > TURN_PLAN_MIN_CURVATURE and p > s:
         target = min(p, max(s, TURN_PLAN_MAX_CURVATURE))
         if self.direction > 0.0:
-          target = min(target, max(s, TURN_RIGHT_MAX_RATIO * s, TURN_RIGHT_MIN_CAP))
+          ratio = right_turn_cap_ratio(turn_angle_deg)
+          target = min(target, max(s, ratio * s, TURN_RIGHT_MIN_CAP))
         curvature = self.direction * (s + follow * (target - s))
 
     return curvature

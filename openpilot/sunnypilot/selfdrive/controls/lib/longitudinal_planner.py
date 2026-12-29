@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.follow_buffer import FollowBuffer
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_follow import SpeedLimitFollow
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
@@ -38,6 +39,7 @@ class LongitudinalPlannerSP:
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
+    self.nav_guided = NavGuidedSlowdown()
     self.resolver = SpeedLimitResolver()
     self.sla = SpeedLimitAssist(CP, CP_SP)
     self.slf = SpeedLimitFollow() if CP.brand == "rivian" and CP.openpilotLongitudinalControl else None
@@ -71,6 +73,9 @@ class LongitudinalPlannerSP:
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
 
+    # Nav-guided pre-turn / pre-exit slowdown (blends with SCC via lowest v_target)
+    self.nav_guided.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
+
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
 
@@ -89,6 +94,7 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
+      LongitudinalPlanSource.navGuided: (self.nav_guided.output_v_target, self.nav_guided.output_a_target),
     }
 
     self.source = min(targets, key=lambda k: targets[k][0])
@@ -120,6 +126,10 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.longitudinalPlanSource = self.source
     longitudinalPlanSP.vTarget = float(self.output_v_target)
     longitudinalPlanSP.aTarget = float(self.output_a_target)
+
+    # Soft non-startling chime when Auto pre-action countdown starts (before events freeze)
+    if self.nav_guided.chime_request:
+      self.events_sp.add(custom.OnroadEventSP.EventName.navGuidedPreAction)
     longitudinalPlanSP.events = self.events_sp.to_msg()
 
     # Smart Cruise Control
@@ -140,6 +150,22 @@ class LongitudinalPlannerSP:
     sccMap.aTarget = float(self.scc.map.output_a_target)
     sccMap.enabled = self.scc.map.is_enabled
     sccMap.active = self.scc.map.is_active
+
+    # Nav-guided slowdown + HUD cues (+ RiView telemetry; unknown keys ignored by older APKs)
+    navGuided = longitudinalPlanSP.navGuided
+    navGuided.enabled = self.nav_guided.is_enabled
+    navGuided.active = self.nav_guided.is_active
+    navGuided.vTarget = float(self.nav_guided.output_v_target)
+    navGuided.aTarget = float(self.nav_guided.output_a_target)
+    navGuided.awaitingConfirm = bool(self.nav_guided.awaiting_confirm)
+    navGuided.aboutToFire = bool(self.nav_guided.about_to_fire)
+    navGuided.maneuverDirection = int(self.nav_guided.maneuver_direction)
+    navGuided.maneuverDistance = float(self.nav_guided.maneuver_distance)
+    navGuided.targetSpeed = float(self.nav_guided.target_speed)
+    navGuided.preActionS = float(self.nav_guided.pre_action_s)
+    navGuided.turnAngleDeg = float(self.nav_guided.geometry_turn_angle_deg)
+    navGuided.maneuverKind = int(self.nav_guided.maneuver_kind)
+    navGuided.geometryValid = bool(self.nav_guided.geometry_from_route)
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit
