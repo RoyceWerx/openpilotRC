@@ -19,6 +19,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.common.realtime import DT_MDL
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   FrozenDistanceTracker,
   NavGuidedTriggerMode,
@@ -27,6 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  RoutePolylineCache,
   analyze_route_geometry,
   fallback_geometry,
   target_speed_from_geometry,
@@ -852,3 +854,291 @@ class TestPlannerNavBlend(OpenpilotTestCase):
     # Inline constant — importing longitudinal_planner pulls acados in this env
     cruise_min = -0.5
     assert TARGET_ACCEL_MIN < cruise_min
+
+
+class TestDeadReckonedDistance(OpenpilotTestCase):
+  """20 Hz coasting between 1 Hz navd ticks + smooth re-anchor."""
+
+  def test_coasts_between_ticks_at_highway_speed(self):
+    """At 70 mph (~31.3 m/s), 1 s of coasting closes ~31 m — the gap between navd ticks."""
+    dr = DeadReckonedDistance()
+    v = 70.0 * CV.MPH_TO_MS
+    d, is_tick = dr.update(200.0, v, DT_MDL, recv_time=1.0)
+    assert is_tick
+    assert abs(d - 200.0) < 1e-6
+
+    # 19 more 20 Hz frames with the same recv_time → pure coast
+    for _ in range(19):
+      d, is_tick = dr.update(200.0, v, DT_MDL, recv_time=1.0)
+      assert not is_tick
+    expected = 200.0 - v * DT_MDL * 19
+    assert abs(d - expected) < 1e-3
+    assert d > 0.0
+    assert dr.coast_frames == 19
+    assert dr.raw_ticks == 1
+
+  def test_smooth_reanchor_on_fresh_tick(self):
+    dr = DeadReckonedDistance()
+    v = 30.0
+    d0, _ = dr.update(100.0, v, DT_MDL, recv_time=1.0)
+    # Coast a few frames
+    for _ in range(5):
+      dr.update(100.0, v, DT_MDL, recv_time=1.0)
+    coasted = dr.estimated
+    assert coasted is not None and coasted < 100.0
+    # Fresh navd tick with a small GPS correction → snap (within REANCHOR_SNAP_EPS)
+    raw_new = coasted - v * 0.1  # roughly where we expect to be
+    d1, is_tick = dr.update(raw_new, v, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert abs(d1 - raw_new) < 1e-6
+
+  def test_reanchor_rate_limits_large_jump(self):
+    dr = DeadReckonedDistance()
+    dr.update(100.0, 20.0, DT_MDL, recv_time=1.0)
+    for _ in range(3):
+      dr.update(100.0, 20.0, DT_MDL, recv_time=1.0)
+    before = dr.estimated
+    assert before is not None and before < 100.0
+    # Huge GPS jump upward — must not snap the full amount in one frame
+    d, is_tick = dr.update(200.0, 20.0, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert d < 200.0
+    assert d > before  # progressed toward raw
+    assert d <= before + 20.0  # rate-limited step from pre-jump estimate
+
+  def test_clamps_at_zero(self):
+    dr = DeadReckonedDistance()
+    dr.update(2.0, 30.0, DT_MDL, recv_time=1.0)
+    for _ in range(20):
+      d, _ = dr.update(2.0, 30.0, DT_MDL, recv_time=1.0)
+    assert d == 0.0
+
+  def test_frozen_guard_uses_raw_ticks_only(self):
+    """Coasted estimates must NOT feed FrozenDistanceTracker — only raw navd ticks."""
+    tr = FrozenDistanceTracker()
+    dr = DeadReckonedDistance()
+    v = 20.0
+    # Simulate healthy 1 Hz navd: raw advances each second, 20 Hz coast in between
+    raw = 200.0
+    recv = 1.0
+    now = 0.0
+    frozen = False
+    for sec in range(5):
+      # Fresh tick
+      d, is_tick = dr.update(raw, v, DT_MDL, recv_time=recv)
+      assert is_tick
+      if tr.update(raw, v, 1.0):  # ~1 s between raw ticks
+        frozen = True
+        break
+      # 19 coast frames — tracker must NOT be called with coasted values
+      for _ in range(19):
+        now += DT_MDL
+        d, is_tick = dr.update(raw, v, DT_MDL, recv_time=recv)
+        assert not is_tick
+      raw = max(0.0, raw - v * 1.0)
+      recv += 1.0
+    assert not frozen
+    assert dr.raw_ticks == 5
+
+  def test_frozen_still_trips_on_stuck_raw(self):
+    """Identical raw distance for >2 s of navd ticks still fails safe."""
+    tr = FrozenDistanceTracker()
+    dr = DeadReckonedDistance()
+    v = 20.0
+    frozen = False
+    for sec in range(5):
+      recv = float(sec + 1)
+      dr.update(90.0, v, DT_MDL, recv_time=recv)
+      if tr.update(90.0, v, 1.0):
+        frozen = True
+        break
+      for _ in range(19):
+        dr.update(90.0, v, DT_MDL, recv_time=recv)
+    assert frozen
+
+
+class TestRoutePolylineCache(OpenpilotTestCase):
+  def test_cache_hit_identical_geometry(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    cache = RoutePolylineCache()
+    g1 = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=10.0)
+    assert g1.valid and g1.from_route
+    assert cache.builds == 1
+    assert cache.misses == 1
+    assert cache.hits == 0
+
+    g2 = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=10.0)
+    assert cache.builds == 1  # no rebuild
+    assert cache.hits == 1
+    assert abs(g1.turn_angle_deg - g2.turn_angle_deg) < 1e-9
+    assert abs(g1.curvature - g2.curvature) < 1e-12
+    assert abs(g1.apex_offset_m - g2.apex_offset_m) < 1e-12
+
+  def test_reroute_invalidates_cache(self):
+    route_a, lon, lat, dist = _polyline_right_angle()
+    route_b, _, _, _ = _polyline_gentle_fork(35.0)
+    cache = RoutePolylineCache()
+    analyze_route_geometry(route_a, lon, lat, dist, cache=cache, recv_time=1.0)
+    assert cache.builds == 1
+    # Same recv_time but different geometry → miss + rebuild
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=1.0)
+    assert cache.builds == 2
+    # New recv_time on same geometry → also rebuild (fingerprint includes recv_time)
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=2.0)
+    assert cache.builds == 3
+    # Identical fingerprint → hit
+    analyze_route_geometry(route_b, lon, lat, dist, cache=cache, recv_time=2.0)
+    assert cache.builds == 3
+    assert cache.hits >= 1
+
+  def test_uncached_matches_cached(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    g_direct = analyze_route_geometry(route, lon, lat, dist)
+    cache = RoutePolylineCache()
+    g_cached = analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=0.0)
+    assert g_direct.valid and g_cached.valid
+    assert abs(g_direct.turn_angle_deg - g_cached.turn_angle_deg) < 0.5
+    assert abs(g_direct.curvature - g_cached.curvature) < 0.01
+
+
+class TestDisabledHotPath(OpenpilotTestCase):
+  def test_desire_disabled_is_noop(self):
+    params = Params()
+    params.put_bool("NavGuidedDriving", False)
+    d = NavGuidedDesire()
+    d.enabled = False
+    d.frame = 1
+    nav = DummyNav("turn", "left", 40.)
+    cs = DummyCarState(vEgo=7., leftBlinker=True)
+    d.update(cs, True, nav, nav_fresh=True)
+    assert d.turn_direction == TurnDirection.none
+    assert d.lane_change_direction == LaneChangeDirection.none
+    assert d.estimated_distance is None
+    assert d._distance.raw_ticks == 0
+
+  def test_slowdown_disabled_is_noop(self):
+    params = Params()
+    params.put_bool("NavGuidedDriving", False)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = False
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=20.))
+    ctrl.update(sm, True, False, 20., 0., 25., now=100.0)
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+    assert ctrl._distance.raw_ticks == 0
+    assert ctrl._route_cache.builds == 0
+
+  def test_slowdown_dead_reckons_between_1hz_ticks(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v = 70.0 * CV.MPH_TO_MS
+    sm = FakeSM(DummyNav("turn", "right", 200.), recv_time=100.0,
+                car_state=DummyCarState(vEgo=v))
+    ctrl.update(sm, True, False, v, 0., 35., now=100.0)
+    assert ctrl.is_active
+    d0 = ctrl.maneuver_distance
+    # Same recv_time for subsequent 20 Hz frames → coast
+    for _ in range(10):
+      ctrl.update(sm, True, False, v, 0., 35., now=100.0)
+    assert ctrl.maneuver_distance < d0
+    assert abs((d0 - ctrl.maneuver_distance) - v * DT_MDL * 10) < 0.05
+    assert ctrl._distance.raw_ticks == 1
+    assert ctrl._distance.coast_frames == 10
+
+
+class TestNavGuidedBench(OpenpilotTestCase):
+  """Micro-benchmark of the 20 Hz slowdown update path (cache + dead-reckon)."""
+
+  def test_update_path_timing(self):
+    enable_nav_guided()
+    route, lon, lat, dist = _polyline_right_angle()
+
+    class RouteSM(FakeSM):
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        import time as _t
+        mono = _t.monotonic()
+        self.seen["navRoute"] = True
+        self.valid["navRoute"] = True
+        self.recv_time["navRoute"] = mono
+        self.seen["gpsLocation"] = True
+        self.valid["gpsLocation"] = True
+        self.recv_time["gpsLocation"] = mono
+        self.logMonoTime = {"gpsLocation": int(mono * 1e9), "gpsLocationExternal": 0,
+                            "navInstruction": int(mono * 1e9), "navRoute": int(mono * 1e9)}
+        self._route = route
+        self._lon = lon
+        self._lat = lat
+        # Keep navInstruction recv_time fresh relative to wall clock for nav_instruction_fresh
+        self.recv_time["navInstruction"] = mono
+
+      def __getitem__(self, key):
+        if key == "navRoute":
+          class C:
+            def __init__(self, longitude, latitude):
+              self.longitude = longitude
+              self.latitude = latitude
+          return type("NR", (), {"coordinates": [C(float(p[0]), float(p[1])) for p in self._route]})()
+        if key == "gpsLocation":
+          return type("GPS", (), {"longitude": self._lon, "latitude": self._lat, "hasFix": True})()
+        return super().__getitem__(key)
+
+    import time as _time
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v = 25.0
+    sm = RouteSM(DummyNav("turn", "right", dist), recv_time=0.0,
+                 car_state=DummyCarState(vEgo=v))
+    # recv_time overwritten in RouteSM.__init__ to monotonic
+
+    # Warm-up (includes first cache build)
+    for _ in range(5):
+      ctrl.update(sm, True, False, v, 0., 30., now=_time.monotonic())
+
+    builds_after_warmup = ctrl._route_cache.builds
+    hits_before = ctrl._route_cache.hits
+    assert builds_after_warmup >= 1, "expected route cache to build when GPS+navRoute present"
+
+    n = 200
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      ctrl.update(sm, True, False, v, 0., 30., now=_time.monotonic())
+    elapsed = _time.perf_counter() - t0
+    per_frame_us = (elapsed / n) * 1e6
+
+    # Cache must stay warm — no rebuilds during the timed loop
+    assert ctrl._route_cache.builds == builds_after_warmup
+    assert ctrl._route_cache.hits > hits_before
+    # Well inside the 50 ms Jetlink frame budget (report in PR; assert soft ceiling)
+    assert per_frame_us < 5000.0, f"per-frame {per_frame_us:.1f} µs exceeds 5 ms soft budget"
+    print(f"\nnav_guided 20 Hz update: {per_frame_us:.1f} µs/frame "
+          f"(cache hits={ctrl._route_cache.hits}, builds={ctrl._route_cache.builds})")
+
+  def test_uncached_vs_cached_microbench(self):
+    """Before/after style: rebuild-every-frame vs warm cache on analyze_route_geometry."""
+    import time as _time
+    route, lon, lat, dist = _polyline_right_angle()
+    n = 100
+
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      analyze_route_geometry(route, lon, lat, dist)  # no cache → rebuild each call
+    uncached_us = (_time.perf_counter() - t0) / n * 1e6
+
+    cache = RoutePolylineCache()
+    # Prime
+    analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=1.0)
+    t0 = _time.perf_counter()
+    for _ in range(n):
+      analyze_route_geometry(route, lon, lat, dist, cache=cache, recv_time=1.0)
+    cached_us = (_time.perf_counter() - t0) / n * 1e6
+
+    print(f"\nanalyze_route_geometry: uncached={uncached_us:.1f} µs/call, "
+          f"cached={cached_us:.1f} µs/call, speedup={uncached_us / max(cached_us, 1e-9):.1f}x")
+    assert cache.builds == 1
+    assert cache.hits == n
+    assert cached_us < uncached_us

@@ -18,10 +18,13 @@ from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   RouteGeometry,
+  RoutePolylineCache,
   desire_distance_window,
   fallback_geometry,
+  resolve_geometry_from_sm,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   FrozenDistanceTracker,
@@ -50,9 +53,11 @@ NAV_STALE_S = 3.0
 # Exit-bearing completion: once heading change reaches this fraction of the
 # geometry turn angle, the turn is "far enough" — stop re-pulsing (started).
 # Past this fraction, release the turn desire even if the blinker is still on
-# so the R1S doesn't cut the inside / hold into the next driveway.
+# so the R1S (3.45 m wheelbase) doesn't cut the inside / hold into the next
+# driveway. Complete slightly earlier than a short-wheelbase car so the long
+# chassis finishes tracking the exit bearing without over-rotating.
 EXIT_BEARING_STARTED_FRAC = 0.55
-EXIT_BEARING_COMPLETE_FRAC = 0.92
+EXIT_BEARING_COMPLETE_FRAC = 0.88
 
 # Hold a brief steering-nudge confirmation long enough for DesireHelper's
 # preLaneChange to see torque_applied before nav_lc_active drops.
@@ -94,10 +99,28 @@ class NavGuidedDesire:
     self._confirm_hold_s = 0.0
 
     self._frozen = FrozenDistanceTracker()
+    self._distance = DeadReckonedDistance()
+    self._route_cache = RoutePolylineCache()
+    # Wall-time dt between raw navd ticks for the frozen-distance guard
+    self._last_raw_tick_time: float | None = None
+
+  @property
+  def estimated_distance(self) -> float | None:
+    """Latest dead-reckoned maneuverDistance, or None before the first tick."""
+    return self._distance.estimated
+
+  def geometry_from_sm(self, sm, distance: float, kind: NavManeuverKind,
+                       maneuver_modifier: str | None) -> RouteGeometry:
+    """Resolve route geometry via the shared polyline cache (modeld hot path)."""
+    return resolve_geometry_from_sm(
+      sm, distance, kind, maneuver_modifier, cache=self._route_cache,
+    )
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.enabled = self.params.get_bool("NavGuidedDriving")
+      if not self.enabled:
+        return  # skip remaining param reads when feature is off
       raw = self.params.get("NavGuidedTriggerMode", return_default=True)
       try:
         self.trigger_mode = NavGuidedTriggerMode(int(raw if raw is not None else 0))
@@ -121,6 +144,8 @@ class NavGuidedDesire:
     self._confirm_latched = False
     self._confirm_hold_s = 0.0
     self._frozen.reset()
+    self._distance.reset()
+    self._last_raw_tick_time = None
 
   @property
   def exit_lc_done(self) -> bool:
@@ -180,19 +205,24 @@ class NavGuidedDesire:
              left_edge: bool = False, right_edge: bool = False,
              nav_fresh: bool | None = None, now: float | None = None,
              geometry: RouteGeometry | None = None,
-             turn_heading_rad: float = 0.0) -> None:
+             turn_heading_rad: float = 0.0,
+             nav_recv_time: float | None = None) -> None:
     """Update suggested turn / lane-change from nav.
 
     `geometry` (optional) widens/narrows the desire window and drives exit-bearing
     completion. `turn_heading_rad` is DesireHelper's accumulated heading toward
     the signalled side — used with geometry to finish the turn cleanly.
+    `nav_recv_time` (SubMaster recv_time) drives 20 Hz dead-reckoning between
+    1 Hz navd ticks; frozen-distance only samples raw ticks.
     """
     self.frame += 1
     self._update_params()
     self._clear()
 
     if not self.enabled or not lateral_active:
-      self._reset_maneuver_state()
+      # Hot-path no-op when feature is off — no parse / geometry / dead-reckon
+      if self._maneuver_key is not None or self._distance.estimated is not None:
+        self._reset_maneuver_state()
       self.exit_bearing_delta_rad = 0.0
       self._maneuver_key = None
       self._prev_left_blinker = CS.leftBlinker
@@ -208,10 +238,11 @@ class NavGuidedDesire:
       self._prev_right_blinker = CS.rightBlinker
       return
 
+    raw_distance = nav_instruction.maneuverDistance
     maneuver = parse_nav_maneuver(
       nav_instruction.maneuverType,
       nav_instruction.maneuverModifier,
-      nav_instruction.maneuverDistance,
+      raw_distance,
     )
     if not maneuver.valid:
       self._reset_maneuver_state()
@@ -226,11 +257,26 @@ class NavGuidedDesire:
       self._maneuver_key = maneuver.key
       self._reset_maneuver_state()
 
-    # Frozen distance while moving → treat like stale nav
-    if self._frozen.update(maneuver.distance, CS.vEgo, DT_MDL):
+    # 20 Hz dead-reckon between 1 Hz navd ticks; freeze-check raw ticks only
+    if nav_recv_time is not None:
+      recv = float(nav_recv_time)
+    else:
+      recv = self._distance.synthesize_recv_time(float(raw_distance))
+
+    distance, is_raw_tick = self._distance.update(float(raw_distance), CS.vEgo, DT_MDL, recv)
+    if distance < 0.0:
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
+
+    if is_raw_tick:
+      now_t = now if now is not None else time.monotonic()
+      raw_dt = DT_MDL if self._last_raw_tick_time is None else max(now_t - self._last_raw_tick_time, DT_MDL)
+      self._last_raw_tick_time = now_t
+      if self._frozen.update(float(raw_distance), CS.vEgo, raw_dt):
+        self._prev_left_blinker = CS.leftBlinker
+        self._prev_right_blinker = CS.rightBlinker
+        return
 
     # Fresh matching blinker rising edge re-arms after a hard cancel
     if self._matching_blinker_rising(CS, maneuver.side):
@@ -279,7 +325,7 @@ class NavGuidedDesire:
     # --- Intersection turns ---
     if maneuver.kind == NavManeuverKind.TURN:
       d_min, d_max = desire_distance_window(maneuver.kind, geom, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
-      in_window = d_min <= maneuver.distance <= d_max
+      in_window = d_min <= distance <= d_max
       speed_ok = self._turn_speed_ok(CS.vEgo)
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
@@ -298,7 +344,7 @@ class NavGuidedDesire:
         self._prev_right_blinker = CS.rightBlinker
         return
 
-      in_window = EXIT_LC_MIN_M <= maneuver.distance <= EXIT_LC_MAX_M
+      in_window = EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
       speed_ok = CS.vEgo >= EXIT_LC_MIN_SPEED
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
       edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)

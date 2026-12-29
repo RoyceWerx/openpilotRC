@@ -69,7 +69,8 @@ class DesireHelper:
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-             nav_instruction=None, nav_fresh: bool = False):
+             nav_instruction=None, nav_fresh: bool = False, nav_recv_time: float | None = None,
+             nav_geometry=None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -92,6 +93,8 @@ class DesireHelper:
       left_edge=left_edge_detected, right_edge=right_edge_detected,
       nav_fresh=nav_fresh,
       turn_heading_rad=self.turn_heading,
+      nav_recv_time=nav_recv_time,
+      geometry=nav_geometry,
     )
     if self.nav_guided.turn_direction != TurnDirection.none:
       # Nav turn overrides blinker lane-turn when both agree or nav is Auto

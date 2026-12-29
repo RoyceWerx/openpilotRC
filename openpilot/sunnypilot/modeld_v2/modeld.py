@@ -39,6 +39,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import nav_instruction_from_sm
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import parse_nav_maneuver
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
@@ -355,9 +356,11 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
-  ignore_nav = ["navInstruction"]
+  # navRoute/GPS optional — used for geometry-aware turn windows; fail-safe when absent
+  ignore_nav = ["navInstruction", "navRoute", "gpsLocation", "gpsLocationExternal"]
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay", "navInstruction"],
+                  "carControl", "controlsState", "lateralDelay", "navInstruction", "navRoute",
+                  "gpsLocation", "gpsLocationExternal"],
                  ignore_alive=ignore_nav, ignore_avg_freq=ignore_nav, ignore_valid=ignore_nav)
 
   publish_state = PublishState()
@@ -542,8 +545,18 @@ def main(demo=False):
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       # navInstruction → DesireHelper for both Jetlink big model and on-device fallback (same rising-edge path)
       nav_msg, nav_fresh = nav_instruction_from_sm(sm)
+      nav_recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
+      nav_geom = None
+      # Geometry only when nav-guided is on — keep Jetlink frame budget flat otherwise
+      if nav_fresh and nav_msg is not None and DH.nav_guided.enabled:
+        m = parse_nav_maneuver(nav_msg.maneuverType, nav_msg.maneuverModifier, nav_msg.maneuverDistance)
+        if m.valid:
+          est = DH.nav_guided.estimated_distance
+          dist = float(est) if est is not None else float(m.distance)
+          nav_geom = DH.nav_guided.geometry_from_sm(sm, dist, m.kind, m.maneuver_modifier)
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
-                nav_instruction=nav_msg, nav_fresh=nav_fresh)
+                nav_instruction=nav_msg, nav_fresh=nav_fresh, nav_recv_time=nav_recv,
+                nav_geometry=nav_geom)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

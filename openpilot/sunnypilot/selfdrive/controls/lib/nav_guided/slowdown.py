@@ -23,14 +23,13 @@ from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
-from openpilot.selfdrive.navigation.helpers import latest_gps_source
 # Match LongitudinalPlanner.A_CRUISE_MIN without importing the planner (circular).
 A_CRUISE_MIN = -0.5
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
-  analyze_route_geometry,
-  fallback_geometry,
-  route_coords_from_msg,
+  RoutePolylineCache,
+  resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
@@ -149,11 +148,16 @@ class NavGuidedSlowdown:
     self.geometry_from_route = False
 
     self._frozen = FrozenDistanceTracker()
+    self._distance = DeadReckonedDistance()
+    self._route_cache = RoutePolylineCache()
     self._maneuver_key = None
+    self._last_raw_tick_time: float | None = None
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.enabled = self.params.get_bool("NavGuidedDriving")
+      if not self.enabled:
+        return
       raw = self.params.get("NavGuidedTriggerMode", return_default=True)
       try:
         self.trigger_mode = NavGuidedTriggerMode(int(raw if raw is not None else 0))
@@ -168,6 +172,12 @@ class NavGuidedSlowdown:
     self.target_speed = 0.0
     self.geometry_turn_angle_deg = 0.0
     self.geometry_from_route = False
+
+  def _reset_tracking(self) -> None:
+    self._frozen.reset()
+    self._distance.reset()
+    self._last_raw_tick_time = None
+    self._maneuver_key = None
 
   def _reset_output(self) -> None:
     self.v_target = V_CRUISE_UNSET
@@ -212,32 +222,18 @@ class NavGuidedSlowdown:
       return False
     return True
 
-  def _resolve_geometry(self, sm, maneuver):
-    route = None
-    ego_lon = ego_lat = None
-    try:
-      if sm.seen.get("navRoute", False) and sm.valid.get("navRoute", False):
-        route = route_coords_from_msg(sm["navRoute"])
-      gps_svc = latest_gps_source(sm)
-      if gps_svc is not None:
-        gps = sm[gps_svc]
-        ego_lon, ego_lat = float(gps.longitude), float(gps.latitude)
-    except Exception:
-      route = None
+  def _resolve_geometry(self, sm, maneuver, distance: float):
+    return resolve_geometry_from_sm(
+      sm, distance, maneuver.kind, maneuver.maneuver_modifier, cache=self._route_cache,
+    )
 
-    geom = analyze_route_geometry(route, ego_lon, ego_lat, maneuver.distance,
-                                  maneuver_modifier=maneuver.maneuver_modifier)
-    if not geom.valid:
-      geom = fallback_geometry(maneuver.kind, maneuver.maneuver_modifier)
-    return geom
-
-  def _update_hud(self, maneuver, v_maneuver: float, CS) -> None:
+  def _update_hud(self, maneuver, distance: float, v_maneuver: float, CS) -> None:
     self.maneuver_direction = maneuver_direction_int(maneuver.side)
-    self.maneuver_distance = float(maneuver.distance)
+    self.maneuver_distance = float(distance)
     self.target_speed = float(v_maneuver)
 
-    in_turn_window = maneuver.kind == NavManeuverKind.TURN and TURN_DESIRE_MIN_M <= maneuver.distance <= TURN_DESIRE_MAX_M
-    in_exit_window = maneuver.kind == NavManeuverKind.EXIT and EXIT_LC_MIN_M <= maneuver.distance <= EXIT_LC_MAX_M
+    in_turn_window = maneuver.kind == NavManeuverKind.TURN and TURN_DESIRE_MIN_M <= distance <= TURN_DESIRE_MAX_M
+    in_exit_window = maneuver.kind == NavManeuverKind.EXIT and EXIT_LC_MIN_M <= distance <= EXIT_LC_MAX_M
     in_window = in_turn_window or in_exit_window
 
     blinker_match = (
@@ -260,11 +256,11 @@ class NavGuidedSlowdown:
     # Gas override: never leave a v_target < v_cruise under the driver's foot
     if long_override:
       self._reset_output()
-      self._frozen.reset()
-      self._maneuver_key = None
+      self._reset_tracking()
       return
 
     if not self.is_enabled:
+      # Hot-path no-op when feature is off (aside from soft-release unwind)
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
@@ -274,31 +270,47 @@ class NavGuidedSlowdown:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
-      self._frozen.reset()
-      self._maneuver_key = None
+      self._reset_tracking()
       return
 
     ni = sm["navInstruction"]
-    maneuver = parse_nav_maneuver(ni.maneuverType, ni.maneuverModifier, ni.maneuverDistance)
+    raw_distance = ni.maneuverDistance
+    maneuver = parse_nav_maneuver(ni.maneuverType, ni.maneuverModifier, raw_distance)
     if not maneuver.valid:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
-      self._frozen.reset()
-      self._maneuver_key = None
+      self._reset_tracking()
       return
 
     if self._maneuver_key != maneuver.key:
       self._maneuver_key = maneuver.key
       self._frozen.reset()
+      self._distance.reset()
+      self._last_raw_tick_time = None
 
-    if self._frozen.update(maneuver.distance, v_ego, DT_MDL):
+    recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
+    if recv <= 0.0:
+      recv = self._distance.synthesize_recv_time(float(raw_distance))
+
+    distance, is_raw_tick = self._distance.update(float(raw_distance), v_ego, DT_MDL, recv)
+    if distance < 0.0:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
       return
 
-    geom = self._resolve_geometry(sm, maneuver)
+    # Frozen-distance guard samples *raw* navd ticks only (not coasted estimates)
+    if is_raw_tick:
+      raw_dt = DT_MDL if self._last_raw_tick_time is None else max(now - self._last_raw_tick_time, DT_MDL)
+      self._last_raw_tick_time = now
+      if self._frozen.update(float(raw_distance), v_ego, raw_dt):
+        if self._begin_or_continue_release(v_ego, v_cruise):
+          return
+        self._reset_output()
+        return
+
+    geom = self._resolve_geometry(sm, maneuver, distance)
     self.geometry_turn_angle_deg = geom.abs_turn_angle_deg
     self.geometry_from_route = geom.from_route
 
@@ -310,7 +322,7 @@ class NavGuidedSlowdown:
       start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
     elif maneuver.kind == NavManeuverKind.EXIT:
       # Cap in-lane slowdown gently until close enough for the ramp / post-LC
-      if maneuver.distance > EXIT_HEAVY_DECEL_M:
+      if distance > EXIT_HEAVY_DECEL_M:
         v_maneuver = max(v_maneuver, EXIT_GENTLE_FLOOR)
       floor_m = 160.0 if geom.is_gentle else 200.0
       ceiling_m = max(EXIT_SLOWDOWN_START_M, 480.0)
@@ -322,10 +334,10 @@ class NavGuidedSlowdown:
       return
 
     CS = sm["carState"]
-    self._update_hud(maneuver, v_maneuver, CS)
+    self._update_hud(maneuver, distance, v_maneuver, CS)
 
     v_t, a_t = compute_nav_slowdown_target(
-      v_ego, a_ego, maneuver.distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,
+      v_ego, a_ego, distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,
     )
     if v_t >= V_CRUISE_UNSET - 1.0 or not math.isfinite(v_t) or v_t >= v_cruise:
       if self.is_active or self._releasing:

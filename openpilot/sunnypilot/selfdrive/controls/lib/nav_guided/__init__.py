@@ -11,10 +11,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   NavManeuverSide,
   parse_nav_maneuver,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  CachedRoutePolyline,
   RouteGeometry,
+  RoutePolylineCache,
   analyze_route_geometry,
   fallback_geometry,
+  resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
@@ -24,6 +28,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
 
 __all__ = [
+  "CachedRoutePolyline",
+  "DeadReckonedDistance",
   "FrozenDistanceTracker",
   "NavGuidedDesire",
   "NavGuidedSlowdown",
@@ -31,9 +37,11 @@ __all__ = [
   "NavManeuverKind",
   "NavManeuverSide",
   "RouteGeometry",
+  "RoutePolylineCache",
   "analyze_route_geometry",
   "fallback_geometry",
   "parse_nav_maneuver",
+  "resolve_geometry_from_sm",
   "slowdown_start_distance",
   "target_speed_from_geometry",
 ]
