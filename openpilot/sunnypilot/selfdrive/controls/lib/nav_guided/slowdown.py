@@ -34,6 +34,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   RoutePolylineCache,
   TURN_SPEED_MIN,
   fallback_geometry,
+  is_slight_gentle_curve,
   peak_curvature_lookahead,
   resolve_geometry_from_sm,
   target_speed_from_geometry,
@@ -52,6 +53,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
   lane_guidance_supports,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  BLOCK_REASON_BLINDSPOT,
+  BLOCK_REASON_DRIVER_OVERRIDE,
+  BLOCK_REASON_NONE,
+  BLOCK_REASON_ROAD_EDGE,
+  BLOCK_REASON_SPEED_HIGH,
+  BLOCK_REASON_STALE_NAV,
   FrozenDistanceTracker,
   NavGuidedTriggerMode,
   NavManeuver,
@@ -201,6 +208,8 @@ class NavGuidedSlowdown:
     self.maneuver_kind = 0  # NavManeuverKind int
     self.chime_request = False
     self.route_source = ""  # rivian_google_maps | mapbox_fallback | ""
+    self.block_reason = BLOCK_REASON_NONE
+    self.lane_prep_active = False
 
     self._frozen = FrozenDistanceTracker()
     self._distance = DeadReckonedDistance()
@@ -237,6 +246,8 @@ class NavGuidedSlowdown:
     self.pre_action_s = 0.0
     self.maneuver_kind = 0
     self.chime_request = False
+    self.block_reason = BLOCK_REASON_NONE
+    self.lane_prep_active = False
     self._pre_action.reset()
 
   def _refresh_route_source(self) -> None:
@@ -370,24 +381,41 @@ class NavGuidedSlowdown:
       return None
     return float(min(v_current, v_next))
 
+  def _side_blocked(self, CS, side: NavManeuverSide, *,
+                    left_edge: bool = False, right_edge: bool = False) -> tuple[bool, bool]:
+    """Return (blindspot, road_edge) for the maneuver side. Never bypass Level-2 checks."""
+    if side == NavManeuverSide.LEFT:
+      return bool(getattr(CS, "leftBlindspot", False)), bool(left_edge)
+    if side == NavManeuverSide.RIGHT:
+      return bool(getattr(CS, "rightBlindspot", False)), bool(right_edge)
+    return False, False
+
   def _update_hud(self, maneuver, distance: float, v_maneuver: float, CS,
-                  lanes=None) -> None:
+                  lanes=None, *, geometry=None, left_edge: bool = False,
+                  right_edge: bool = False, suppress_prompt: bool = False) -> None:
     self.maneuver_direction = maneuver_direction_int(maneuver.side)
     self.maneuver_distance = float(distance)
     self.target_speed = float(v_maneuver)
     self.maneuver_kind = int(maneuver.kind)
 
+    lane_ok = False
+    d_max_exit = EXIT_LC_MAX_M
     if maneuver.kind == NavManeuverKind.TURN:
       in_window = self._window_with_hysteresis(distance, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
     elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
       in_window = self._window_with_hysteresis(distance, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M)
     elif maneuver.kind == NavManeuverKind.EXIT:
       lane_ok = lane_guidance_supports(maneuver.side, lanes)
-      d_max = exit_lc_max_distance(CS.vEgo, lane_guidance_ok=lane_ok)
-      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, d_max)
+      d_max_exit = exit_lc_max_distance(CS.vEgo, lane_guidance_ok=lane_ok)
+      in_window = self._window_with_hysteresis(distance, EXIT_LC_MIN_M, d_max_exit)
     else:
       in_window = False
       self._in_desire_window = False
+
+    # Highway-exit / multi-lane prep window (lanes guidance optional bonus via d_max)
+    self.lane_prep_active = bool(
+      maneuver.kind == NavManeuverKind.EXIT and in_window
+    )
 
     blinker_match = (
       (maneuver.side == NavManeuverSide.LEFT and CS.leftBlinker and not CS.rightBlinker) or
@@ -405,14 +433,33 @@ class NavGuidedSlowdown:
     else:
       fire_speed_ok = False
 
+    blindspot, edge = self._side_blocked(CS, maneuver.side, left_edge=left_edge, right_edge=right_edge)
+
+    # Priority: driver override → BSM → road edge → speed. stale_nav set by update().
+    if CS.brakePressed:
+      self.block_reason = BLOCK_REASON_DRIVER_OVERRIDE
+    elif blindspot:
+      self.block_reason = BLOCK_REASON_BLINDSPOT
+    elif edge:
+      self.block_reason = BLOCK_REASON_ROAD_EDGE
+    elif in_window and not fire_speed_ok:
+      self.block_reason = BLOCK_REASON_SPEED_HIGH
+    else:
+      self.block_reason = BLOCK_REASON_NONE
+
+    # Shared ≤30° slight-* gentle-curve filter: never prompt a turn on a shallow highway curve
+    gentle_skip = suppress_prompt or is_slight_gentle_curve(geometry, maneuver.maneuver_modifier)
+
     self.awaiting_confirm = bool(
       self.is_enabled and in_window and fire_speed_ok and not auto_mode and not blinker_match
+      and not gentle_skip and not blindspot and not edge and not CS.brakePressed
     )
 
     # Auto pre-action: countdown while in window, speed OK, no blinker yet, no brake override
     should_count = bool(
       self.is_enabled and in_window and fire_speed_ok and auto_mode
-      and not blinker_match and not CS.brakePressed
+      and not blinker_match and not CS.brakePressed and not gentle_skip
+      and not blindspot and not edge
     )
     self._pre_action.update(should_count, DT_MDL)
     self.chime_request = bool(self._pre_action.chime_edge)
@@ -421,7 +468,8 @@ class NavGuidedSlowdown:
     self.about_to_fire = bool(should_count and (self._pre_action.active or self._pre_action.ready))
 
   def update(self, sm: messaging.SubMaster, long_enabled: bool, long_override: bool,
-             v_ego: float, a_ego: float, v_cruise: float, now: float | None = None) -> None:
+             v_ego: float, a_ego: float, v_cruise: float, now: float | None = None,
+             *, left_edge: bool = False, right_edge: bool = False) -> None:
     self.frame += 1
     self._update_params()
     now = now if now is not None else time.monotonic()
@@ -432,6 +480,7 @@ class NavGuidedSlowdown:
     if long_override:
       self._reset_output()
       self._reset_tracking()
+      self.block_reason = BLOCK_REASON_DRIVER_OVERRIDE
       return
 
     if not self.is_enabled:
@@ -443,9 +492,11 @@ class NavGuidedSlowdown:
 
     if not nav_instruction_fresh(sm, max_age=NAV_STALE_S, now=now):
       if self._begin_or_continue_release(v_ego, v_cruise):
+        self.block_reason = BLOCK_REASON_STALE_NAV
         return
       self._reset_output()
       self._reset_tracking()
+      self.block_reason = BLOCK_REASON_STALE_NAV
       return
 
     ni = sm["navInstruction"]
@@ -482,8 +533,10 @@ class NavGuidedSlowdown:
       self._last_raw_tick_time = now
       if self._frozen.update(float(raw_distance), v_ego, raw_dt):
         if self._begin_or_continue_release(v_ego, v_cruise):
+          self.block_reason = BLOCK_REASON_STALE_NAV
           return
         self._reset_output()
+        self.block_reason = BLOCK_REASON_STALE_NAV
         return
 
     geom = self._resolve_geometry(sm, maneuver, distance)
@@ -499,24 +552,22 @@ class NavGuidedSlowdown:
       v_maneuver = chained
 
     self._refresh_route_source()
+    CS = sm["carState"]
+    lanes = getattr(ni, "lanes", None)
+    blindspot, _edge = self._side_blocked(CS, maneuver.side, left_edge=left_edge, right_edge=right_edge)
 
     if maneuver.kind == NavManeuverKind.TURN:
-      # Gentle highway curves (Mapbox "slight *" at speed) must not trigger a slowdown —
-      # only real intersection geometry gets the comfort profile.
-      if (
-        geom.is_gentle
-        and geom.from_route
-        and geom.abs_turn_angle_deg <= 30.0
-        and v_ego >= EXIT_LC_MIN_SPEED
-        and (maneuver.maneuver_modifier or "").startswith("slight")
-      ):
+      # Shared ≤30° slight-* gentle-curve gate (PR #9 + desire parity).
+      # At highway speed skip the comfort brake; desire also suppresses at ≤20 mph.
+      if is_slight_gentle_curve(geom, maneuver.maneuver_modifier) and v_ego >= EXIT_LC_MIN_SPEED:
         if self._begin_or_continue_release(v_ego, v_cruise):
           return
         self.output_v_target = V_CRUISE_UNSET
         self.output_a_target = 0.0
         self.is_active = False
-        self._update_hud(maneuver, distance, v_maneuver, sm["carState"],
-                         lanes=getattr(ni, "lanes", None))
+        self._update_hud(maneuver, distance, v_maneuver, CS, lanes=lanes,
+                         geometry=geom, left_edge=left_edge, right_edge=right_edge,
+                         suppress_prompt=True)
         return
       floor_m = 100.0 if geom.is_gentle else TURN_SLOWDOWN_START_M
       ceiling_m = 420.0 if geom.is_sharp else 360.0
@@ -528,7 +579,13 @@ class NavGuidedSlowdown:
     elif maneuver.kind == NavManeuverKind.EXIT:
       # Cap in-lane slowdown gently until close enough for the ramp / post-LC —
       # but never lift above a chained follow-up turn/roundabout target.
-      if distance > EXIT_HEAVY_DECEL_M and chained is None:
+      #
+      # Travel-lane exit guard: when BSM blocks the exit LC, keep EXIT_GENTLE_FLOOR
+      # even inside EXIT_HEAVY_DECEL_M so we don't dump into heavy decel while still
+      # stuck in the highway travel lane. Driver brake/override always wins above;
+      # BSM / road-edge checks are never bypassed.
+      hold_gentle = (distance > EXIT_HEAVY_DECEL_M) or blindspot
+      if hold_gentle and chained is None:
         v_maneuver = max(v_maneuver, EXIT_GENTLE_FLOOR)
       floor_m = 160.0 if geom.is_gentle else 200.0
       ceiling_m = max(EXIT_SLOWDOWN_START_M, 480.0)
@@ -543,8 +600,8 @@ class NavGuidedSlowdown:
       self._reset_output()
       return
 
-    CS = sm["carState"]
-    self._update_hud(maneuver, distance, v_maneuver, CS, lanes=getattr(ni, "lanes", None))
+    self._update_hud(maneuver, distance, v_maneuver, CS, lanes=lanes,
+                     geometry=geom, left_edge=left_edge, right_edge=right_edge)
 
     v_t, a_t = compute_nav_slowdown_target(
       v_ego, a_ego, distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,

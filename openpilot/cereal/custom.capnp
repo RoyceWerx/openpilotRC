@@ -228,6 +228,9 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     maneuverKind @11 :Int8;     # 0 none, 1 turn, 2 exit, 4 roundabout
     geometryValid @12 :Bool;    # True when turnAngleDeg came from live navRoute
     routeSource @13 :Text;      # "rivian_google_maps" | "mapbox_fallback" | ""
+    # Append-only for wire compatibility (RiView / older APKs ignore unknown keys)
+    blockReason @14 :Text;      # none|blindspot|road_edge|speed_high|driver_override|stale_nav
+    lanePrepActive @15 :Bool;   # inside speed-scaled highway-exit / multi-lane prep window
   }
 
   struct DynamicExperimentalControlDEPRECATED {

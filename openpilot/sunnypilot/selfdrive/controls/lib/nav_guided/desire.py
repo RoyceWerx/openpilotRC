@@ -24,6 +24,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   RoutePolylineCache,
   desire_distance_window,
   fallback_geometry,
+  is_slight_gentle_curve,
   resolve_geometry_from_sm,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
@@ -446,6 +447,14 @@ class NavGuidedDesire:
 
     # --- Intersection turns ---
     if maneuver.kind == NavManeuverKind.TURN:
+      # Shared ≤30° slight-* gentle-curve gate (parity with slowdown.py):
+      # slow highway traffic (≤20 mph) on a shallow highway curve must never
+      # arm a spurious turn desire — geometry confirms it is not an intersection.
+      if is_slight_gentle_curve(geom, maneuver.maneuver_modifier):
+        self._reset_pre_action()
+        self._prev_left_blinker = CS.leftBlinker
+        self._prev_right_blinker = CS.rightBlinker
+        return
       d_min, d_max = desire_distance_window(maneuver.kind, geom, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
       in_window = self._window_with_hysteresis(distance, d_min, d_max)
       speed_ok = self._turn_speed_ok(CS.vEgo)

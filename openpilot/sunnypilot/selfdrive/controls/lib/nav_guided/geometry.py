@@ -113,6 +113,23 @@ class RouteGeometry:
     return self.abs_turn_angle_deg <= 45.0
 
 
+# Shared gate: Mapbox "slight *" with live route geometry confirming a shallow curve.
+# Used by slowdown (skip brake) and desire (skip spurious turn) so they stay in lockstep.
+GENTLE_CURVE_MAX_DEG = 30.0
+
+
+def is_slight_gentle_curve(geometry: RouteGeometry | None, maneuver_modifier: str | None) -> bool:
+  """True for a slight-* maneuver whose live route angle is ≤ GENTLE_CURVE_MAX_DEG.
+
+  Fail-safe: missing / invalid / non-route geometry → False (do not suppress).
+  """
+  if geometry is None or not geometry.valid or not geometry.from_route:
+    return False
+  if not geometry.is_gentle or geometry.abs_turn_angle_deg > GENTLE_CURVE_MAX_DEG:
+    return False
+  return (maneuver_modifier or "").strip().lower().startswith("slight")
+
+
 @dataclass
 class CachedRoutePolyline:
   """Pre-projected navRoute: ENU, arc-lengths, bearings, curvatures."""

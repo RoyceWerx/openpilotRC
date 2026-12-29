@@ -167,6 +167,8 @@ class LongitudinalPlannerSP:
     navGuided.maneuverKind = int(self.nav_guided.maneuver_kind)
     navGuided.geometryValid = bool(self.nav_guided.geometry_from_route)
     navGuided.routeSource = str(getattr(self.nav_guided, "route_source", "") or "")
+    navGuided.blockReason = str(getattr(self.nav_guided, "block_reason", "none") or "none")
+    navGuided.lanePrepActive = bool(getattr(self.nav_guided, "lane_prep_active", False))
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit

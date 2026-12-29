@@ -16,16 +16,31 @@ from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, TURN_COOLDOWN
+from openpilot.selfdrive.controls.lib.desire_helper import (
+  DesireHelper,
+  LaneChangeState,
+  LIVE_POSE_STALE_S,
+  TURN_COOLDOWN,
+  kinematic_yaw_rate,
+  live_pose_yaw_rate,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  BLOCK_REASON_BLINDSPOT,
+  BLOCK_REASON_DRIVER_OVERRIDE,
+  BLOCK_REASON_NONE,
+  BLOCK_REASON_ROAD_EDGE,
+  BLOCK_REASON_SPEED_HIGH,
+  BLOCK_REASON_STALE_NAV,
+  BLOCK_REASON_VALUES,
   FrozenDistanceTracker,
   NavGuidedTriggerMode,
   NavManeuverKind,
   NavManeuverSide,
   maneuver_kind_label,
+  nav_guided_block_cue,
   nav_guided_pre_action_cue,
   nav_guided_slowdown_cue,
   next_chained_maneuver,
@@ -33,13 +48,16 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   FALLBACK_ROUNDABOUT_DEFAULT,
+  GENTLE_CURVE_MAX_DEG,
   ROUNDABOUT_SPEED_MAX,
+  RouteGeometry,
   RoutePolylineCache,
   TURN_SPEED_MIN,
   analyze_route_geometry,
   build_route_cache,
   desire_distance_window,
   fallback_geometry,
+  is_slight_gentle_curve,
   peak_curvature_lookahead,
   project_ego_along_cached,
   target_speed_from_geometry,
@@ -2196,3 +2214,271 @@ class TestSmoothDecelAndExitPrep(OpenpilotTestCase):
     ctrl.maneuver_distance = 80.0
     ctrl.target_speed = 7.0
     assert ctrl.route_source == "mapbox_fallback"
+
+
+class DummyLivePose:
+  """Minimal deviceMotion / livePose stand-in for IMU yaw fusion tests."""
+
+  def __init__(self, z=0.0, valid=True, inputsOK=True, posenetOK=True, sensorsOK=True,
+               as_measurement=False):
+    self.inputsOK = inputsOK
+    self.posenetOK = posenetOK
+    self.sensorsOK = sensorsOK
+    if as_measurement:
+      self.angularVelocityDevice = type("M", (), {
+        "value": [0.0, 0.0, float(z)],
+        "std": [0.0, 0.0, 0.0],
+        "valid": valid,
+      })()
+    else:
+      self.angularVelocityDevice = type("XYZ", (), {
+        "x": 0.0, "y": 0.0, "z": float(z),
+        "valid": valid,
+      })()
+
+
+class TestTravelLaneExitGuardAndTelemetry(OpenpilotTestCase):
+  def test_travel_lane_exit_guard_holds_gentle_floor_on_bsm(self):
+    """BSM-blocked exit LC must keep EXIT_GENTLE_FLOOR even inside heavy window."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    # Inside heavy decel window (< 120 m) at highway speed
+    dist = EXIT_HEAVY_DECEL_M - 20.0
+    assert dist < EXIT_HEAVY_DECEL_M
+    cs_bsm = DummyCarState(vEgo=30., rightBlindspot=True)
+    sm = FakeSM(DummyNav("off ramp", "right", dist), recv_time=99.5, car_state=cs_bsm)
+    ctrl.update(sm, True, False, 30., 0., 33., now=100.0)
+    assert ctrl.block_reason == BLOCK_REASON_BLINDSPOT
+    assert ctrl.target_speed >= EXIT_GENTLE_FLOOR - 1e-3
+    if ctrl.is_active:
+      assert ctrl.output_v_target >= EXIT_GENTLE_FLOOR - 2.0 or ctrl.target_speed >= EXIT_GENTLE_FLOOR - 1e-3
+
+    # BSM clears → normal heavy exit decel may drop below gentle floor
+    ctrl2 = NavGuidedSlowdown()
+    ctrl2.enabled = True
+    ctrl2.frame = 1
+    cs_clear = DummyCarState(vEgo=30., rightBlindspot=False)
+    sm2 = FakeSM(DummyNav("off ramp", "right", dist), recv_time=99.5, car_state=cs_clear)
+    ctrl2.update(sm2, True, False, 30., 0., 33., now=100.0)
+    assert ctrl2.block_reason == BLOCK_REASON_NONE
+    # Without BSM guard, target may sit at the geometry exit speed (< gentle floor)
+    assert ctrl2.target_speed <= EXIT_GENTLE_FLOOR + 1e-3
+
+  def test_travel_lane_exit_guard_resumes_after_clear(self):
+    """Same controller: BSM block → clear → heavy target can fall below floor."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    dist = 80.0
+    sm_bsm = FakeSM(DummyNav("off ramp", "right", dist), recv_time=99.5,
+                    car_state=DummyCarState(vEgo=28., rightBlindspot=True))
+    ctrl.update(sm_bsm, True, False, 28., 0., 33., now=100.0)
+    assert ctrl.block_reason == BLOCK_REASON_BLINDSPOT
+    assert ctrl.target_speed >= EXIT_GENTLE_FLOOR - 1e-3
+    blocked_v = ctrl.target_speed
+
+    sm_clear = FakeSM(DummyNav("off ramp", "right", dist), recv_time=99.5,
+                      car_state=DummyCarState(vEgo=28., rightBlindspot=False))
+    ctrl.update(sm_clear, True, False, 28., 0., 33., now=100.0)
+    assert ctrl.block_reason == BLOCK_REASON_NONE
+    # Cleared: target should not be forced up to gentle floor
+    assert ctrl.target_speed <= blocked_v + 1e-3
+
+  def test_block_reason_all_five_states_and_lane_prep(self):
+    """All 5 non-none blockReason states + lanePrepActive serialize through cereal/opview."""
+    ng_fields = set(custom.LongitudinalPlanSP.NavGuided.schema.fields.keys())
+    assert "blockReason" in ng_fields
+    assert "lanePrepActive" in ng_fields
+    assert BLOCK_REASON_VALUES == {
+      BLOCK_REASON_NONE, BLOCK_REASON_BLINDSPOT, BLOCK_REASON_ROAD_EDGE,
+      BLOCK_REASON_SPEED_HIGH, BLOCK_REASON_DRIVER_OVERRIDE, BLOCK_REASON_STALE_NAV,
+    }
+
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+
+    # blindspot
+    sm = FakeSM(DummyNav("off ramp", "right", 200.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=30., rightBlindspot=True))
+    ctrl.update(sm, True, False, 30., 0., 33., now=100.0)
+    assert ctrl.block_reason == BLOCK_REASON_BLINDSPOT
+    assert ctrl.lane_prep_active
+
+    # road_edge
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("off ramp", "right", 200.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=30.))
+    ctrl.update(sm, True, False, 30., 0., 33., now=100.0, right_edge=True)
+    assert ctrl.block_reason == BLOCK_REASON_ROAD_EDGE
+
+    # speed_high — exit LC needs >= 20 mph; go slower inside prep window
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("off ramp", "right", 200.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=5.0))  # ~11 mph
+    ctrl.update(sm, True, False, 5.0, 0., 33., now=100.0)
+    assert ctrl.block_reason == BLOCK_REASON_SPEED_HIGH
+    assert ctrl.lane_prep_active
+
+    # driver_override (gas)
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("off ramp", "right", 200.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=30.))
+    ctrl.update(sm, True, True, 30., 0., 33., now=100.0)  # long_override
+    assert ctrl.block_reason == BLOCK_REASON_DRIVER_OVERRIDE
+
+    # stale_nav
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("off ramp", "right", 200.), recv_time=50.0,
+                car_state=DummyCarState(vEgo=30.))
+    ctrl.update(sm, True, False, 30., 0., 33., now=100.0)  # age >> NAV_STALE_S
+    assert ctrl.block_reason == BLOCK_REASON_STALE_NAV
+
+    # HUD cue copy
+    assert nav_guided_block_cue(BLOCK_REASON_BLINDSPOT) == "Waiting: BSM"
+    assert nav_guided_block_cue(BLOCK_REASON_NONE, lane_prep_active=True) == "Prep exit lane"
+
+    # opview + cereal serialization for every reason
+    from openpilot.system.webrtc import opview_slim
+    for reason in sorted(BLOCK_REASON_VALUES):
+      ev = log.Event.new_message()
+      plan = ev.init("longitudinalPlanSP")
+      plan.navGuided.enabled = True
+      plan.navGuided.blockReason = reason
+      plan.navGuided.lanePrepActive = reason == BLOCK_REASON_BLINDSPOT
+      out = opview_slim.slim("longitudinalPlanSP", ev.as_reader().longitudinalPlanSP)
+      assert out["navGuided"]["blockReason"] == reason
+      assert out["navGuided"]["lanePrepActive"] is (reason == BLOCK_REASON_BLINDSPOT)
+
+    # Planner attribute publish path
+    ctrl = NavGuidedSlowdown()
+    ctrl.block_reason = BLOCK_REASON_BLINDSPOT
+    ctrl.lane_prep_active = True
+    assert ctrl.block_reason == BLOCK_REASON_BLINDSPOT
+    assert ctrl.lane_prep_active
+
+
+class TestLiveImuYawAndGentleCurveParity(OpenpilotTestCase):
+  def test_live_pose_yaw_rate_valid_and_fallback(self):
+    pose = DummyLivePose(z=0.35, valid=True)
+    assert abs(live_pose_yaw_rate(pose) - 0.35) < 1e-9
+
+    # Measurement-style (LiveLocationKalman)
+    pose_m = DummyLivePose(z=-0.2, valid=True, as_measurement=True)
+    assert abs(live_pose_yaw_rate(pose_m) + 0.2) < 1e-9
+
+    assert live_pose_yaw_rate(None) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=0.3, valid=False)) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=0.3, inputsOK=False)) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=0.3, posenetOK=False)) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=0.3, sensorsOK=False)) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=9.0)) is None  # sanity clamp
+    # Stale recv_time
+    assert live_pose_yaw_rate(pose, now=10.0, recv_time=10.0 - LIVE_POSE_STALE_S - 0.1) is None
+    assert abs(live_pose_yaw_rate(pose, now=10.0, recv_time=10.0 - 0.1) - 0.35) < 1e-9
+
+  def test_desire_helper_fuses_imu_yaw_and_falls_back(self):
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    Params().put_bool("LaneTurnDesire", True)
+    dh = DesireHelper()
+    cs = DummyCarState(vEgo=8., leftBlinker=True, steeringAngleDeg=0.)
+    nav = DummyNav("turn", "left", 40.)
+    geom = RouteGeometry(
+      valid=True, turn_angle_deg=90.0, abs_turn_angle_deg=90.0,
+      curvature=0.02, exit_bearing_delta_rad=math.radians(90.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    # Kinematic baseline (no IMU): zero steer → zero yaw accumulate
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert abs(dh.turn_heading) < 1e-6
+
+    # Fresh IMU yaw should advance turn_heading even with zero steer
+    imu_z = 0.4  # rad/s left
+    pose = DummyLivePose(z=imu_z, valid=True)
+    before = dh.turn_heading
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=pose, live_pose_recv_time=100.0, live_pose_now=100.05)
+    # turnLeft → turn_sign=+1; heading += yaw * DT_MDL
+    assert dh.turn_heading > before
+    assert abs(dh.turn_heading - (before + imu_z * DT_MDL)) < 1e-6
+
+    # Invalid / missing pose → kinematic fallback (zero steer → no change)
+    held = dh.turn_heading
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=DummyLivePose(z=0.4, valid=False),
+              live_pose_recv_time=100.0, live_pose_now=100.05)
+    assert abs(dh.turn_heading - held) < 1e-6
+
+    # Stale pose → kinematic
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=pose, live_pose_recv_time=50.0, live_pose_now=100.0)
+    assert abs(dh.turn_heading - held) < 1e-6
+
+    # Kinematic path with steer still works
+    kin = kinematic_yaw_rate(8.0, 90.0)
+    assert kin > 0.0
+    cs_steer = DummyCarState(vEgo=8., leftBlinker=True, steeringAngleDeg=90.)
+    before = dh.turn_heading
+    dh.update(cs_steer, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert dh.turn_heading > before
+
+  def test_gentle_curve_filter_shared_suppresses_desire_at_low_speed(self):
+    """≤30° slight-* with route geometry must not arm turn desire even at ≤20 mph."""
+    assert GENTLE_CURVE_MAX_DEG == 30.0
+    geom = RouteGeometry(
+      valid=True, turn_angle_deg=-25.0, abs_turn_angle_deg=25.0,
+      curvature=0.001, exit_bearing_delta_rad=math.radians(25.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    assert is_slight_gentle_curve(geom, "slight right")
+    assert not is_slight_gentle_curve(geom, "right")
+    assert not is_slight_gentle_curve(None, "slight right")
+    sharp = RouteGeometry(
+      valid=True, turn_angle_deg=-80.0, abs_turn_angle_deg=80.0,
+      curvature=0.03, exit_bearing_delta_rad=math.radians(80.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    assert not is_slight_gentle_curve(sharp, "slight right")
+
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d.frame = 1
+    # ≤20 mph, inside turn window, blinker on — would fire without the filter
+    cs = DummyCarState(vEgo=8.0, rightBlinker=True)  # ~18 mph
+    nav = DummyNav("turn", "slight right", 40.)
+    d.update(cs, True, nav, nav_fresh=True, geometry=geom)
+    assert d.turn_direction == TurnDirection.none
+
+    # Real intersection (non-slight) still fires at low speed
+    d2 = NavGuidedDesire()
+    d2.enabled = True
+    d2.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    d2.frame = 1
+    nav2 = DummyNav("turn", "right", 40.)
+    d2.update(cs, True, nav2, nav_fresh=True, geometry=sharp)
+    assert d2.turn_direction == TurnDirection.turnRight
+
+    # Slowdown HUD must also suppress awaiting_confirm on gentle slight-*
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "slight right", 40.), recv_time=99.5,
+                car_state=DummyCarState(vEgo=8.0))
+    ctrl._resolve_geometry = lambda *_a, **_k: geom  # type: ignore[method-assign]
+    ctrl.update(sm, True, False, 8.0, 0., 25., now=100.0)
+    assert not ctrl.awaiting_confirm

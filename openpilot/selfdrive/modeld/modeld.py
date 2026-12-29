@@ -333,11 +333,11 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
-  # navRoute/GPS optional — used for geometry-aware turn windows; fail-safe when absent
-  ignore_nav = ["navInstruction", "navRoute", "gpsLocation", "gpsLocationExternal"]
+  # navRoute/GPS/deviceMotion optional — geometry + IMU yaw for exit-bearing; fail-safe when absent
+  ignore_nav = ["navInstruction", "navRoute", "gpsLocation", "gpsLocationExternal", "deviceMotion"]
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay", "navInstruction", "navRoute",
-                  "gpsLocation", "gpsLocationExternal"],
+                  "gpsLocation", "gpsLocationExternal", "deviceMotion"],
                  ignore_alive=ignore_nav, ignore_avg_freq=ignore_nav, ignore_valid=ignore_nav)
 
   publish_state = PublishState()
@@ -505,9 +505,11 @@ def main(demo=False):
           est = DH.nav_guided.estimated_distance
           dist = float(est) if est is not None else float(m.distance)
           nav_geom = DH.nav_guided.geometry_from_sm(sm, dist, m.kind, m.maneuver_modifier)
+      live_pose = sm['deviceMotion'] if sm.seen.get('deviceMotion', False) else None
+      live_pose_recv = float(sm.recv_time.get('deviceMotion', 0.0) or 0.0) or None
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 nav_instruction=nav_msg, nav_fresh=nav_fresh, nav_recv_time=nav_recv,
-                nav_geometry=nav_geom)
+                nav_geometry=nav_geom, live_pose=live_pose, live_pose_recv_time=live_pose_recv)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

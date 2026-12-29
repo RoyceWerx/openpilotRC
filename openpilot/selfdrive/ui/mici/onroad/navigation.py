@@ -10,6 +10,7 @@ from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  nav_guided_block_cue,
   nav_guided_pre_action_cue,
   nav_guided_slowdown_cue,
 )
@@ -84,11 +85,19 @@ class NavigationPanel(Widget):
     ng = sm['longitudinalPlanSP'].navGuided
     if not ng.enabled:
       return ''
+    # Holding cues: BSM / road-edge / prep window (never bypass Level-2 checks)
+    block = str(getattr(ng, 'blockReason', 'none') or 'none')
+    lane_prep = bool(getattr(ng, 'lanePrepActive', False))
+    hold_cue = nav_guided_block_cue(block, lane_prep_active=lane_prep)
+    if hold_cue and block != 'none':
+      return hold_cue
     if ng.awaitingConfirm:
       side = 'left' if ng.maneuverDirection < 0 else 'right' if ng.maneuverDirection > 0 else ''
       dist = float(getattr(ng, 'maneuverDistance', 0.0) or 0.0)
       base = f'Signal {side}' if side else 'Signal to turn'
       return f'{base} · {format_distance(max(0, dist))}' if dist > 1.0 else base
+    if hold_cue and lane_prep and not ng.aboutToFire:
+      return hold_cue
     if ng.aboutToFire or (hasattr(ng, 'preActionS') and ng.preActionS > 0.05):
       return nav_guided_pre_action_cue(
         int(ng.maneuverDirection),
@@ -107,6 +116,8 @@ class NavigationPanel(Widget):
       if src == 'mapbox_fallback':
         return f'{cue} · mapbox' if cue else 'Mapbox route'
       return cue
+    if hold_cue:
+      return hold_cue
     return ''
 
   def _draw_status(self, rect):

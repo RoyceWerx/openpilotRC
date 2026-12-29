@@ -77,6 +77,8 @@ OPVIEW_FIELDS: dict[str, dict] = {
       "maneuverDirection": True, "maneuverDistance": True, "targetSpeed": True,
       "preActionS": True, "turnAngleDeg": True, "maneuverKind": True, "geometryValid": True,
       "routeSource": True,  # rivian_google_maps | mapbox_fallback
+      "blockReason": True,  # none|blindspot|road_edge|speed_high|driver_override|stale_nav
+      "lanePrepActive": True,  # highway-exit / multi-lane prep window
     },
     "longitudinalPlanSource": True,
   },
