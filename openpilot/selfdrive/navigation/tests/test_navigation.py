@@ -19,8 +19,9 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.navigation import navd
 from openpilot.selfdrive.navigation.mapsd import MapsD
+from openpilot.selfdrive.navigation import rivian_route_match as rivian_rm
 from openpilot.selfdrive.navigation.navd import (
-  REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine,
+  POLYLINE_REROUTE_HOLD, REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine,
   banner_lanes, lane_direction, set_banner, upcoming_maneuvers,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
@@ -94,13 +95,14 @@ def mapbox_response(steps):
   return response
 
 
-def route_engine(sm, pm, values):
+def route_engine(sm, pm, values, rivian_route_file=''):
   params = MagicMock()
   params.get.side_effect = values.get
   params.remove.side_effect = lambda key: values.pop(key, None)
   with patch('openpilot.selfdrive.navigation.navd.Api') as api:
     api.return_value.get_token.return_value = 'test-token'
-    return RouteEngine(sm, pm, params=params)
+    # Empty rivian_route_file disables handoff reads (no leftover /dev/shm file)
+    return RouteEngine(sm, pm, params=params, rivian_route_file=rivian_route_file)
 
 
 class RangeServer(ThreadingHTTPServer):
@@ -474,6 +476,148 @@ class TestRouteEngine(unittest.TestCase):
       self.engine.last_position = (0.002, 0)
       self.engine.save_last_position(speed=20)  # moving, but a while since the last save
     self.assertEqual(saved, [{'latitude': 0, 'longitude': 0}, {'latitude': 0, 'longitude': 0.001}, {'latitude': 0, 'longitude': 0.002}])
+
+
+class TestRivianGoogleMapsMatch(unittest.TestCase):
+  """navd constrains Mapbox Directions to the Rivian Google Maps polyline handoff."""
+
+  GOOGLE_POLY = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+  NOW = 1_800_000_000.0
+
+  def setUp(self):
+    self.directory = tempfile.TemporaryDirectory()
+    self.addCleanup(self.directory.cleanup)
+    self.route_file = str(Path(self.directory.name) / "rivian_nav_route.json")
+    self.pm = MagicMock()
+    self.values = {
+      "NavDestination": {"latitude": 43.252, "longitude": -126.453},
+      "LanguageSetting": "main_en",
+    }
+    self.sm = MagicMock()
+    self.sm.valid = dict.fromkeys(("gpsLocation", "gpsLocationExternal"), True)
+    self.sm.logMonoTime = dict.fromkeys(self.sm.valid, 0)
+    self.sm.recv_time = dict.fromkeys(self.sm.valid, 0.0)
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=self.GOOGLE_POLY,
+      destination={"latitude": 43.252, "longitude": -126.453},
+      updated_at=self.NOW,
+    )
+    self.engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=self.route_file)
+    self.engine.last_position, self.engine.last_bearing = (-126.44, 43.0), 0.0
+
+  def test_constrained_request_uses_silent_waypoints(self):
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[-126.4, 43.2], [-126.453, 43.252]]}, "distance": 1000, "duration": 60,
+       "bannerInstructions": [{"distanceAlongGeometry": 100, "primary": {
+         "text": "Arrive", "type": "arrive", "modifier": ""}}]},
+    ])
+    with patch("requests.get", return_value=response) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((-126.453, 43.252))
+    self.assertEqual(get.call_count, 1)
+    self.assertGreaterEqual(get.call_args.args[0].count(";"), 2)
+    params = get.call_args.kwargs["params"]
+    self.assertIn("waypoints", params)
+    self.assertTrue(params["waypoints"].startswith("0;"))
+    self.assertEqual((params["steps"], params["banner_instructions"]), ("true", "true"))
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_RIVIAN)
+    self.assertIsNotNone(self.engine.route)
+
+  def test_failsafe_fallback_on_constrained_error(self):
+    fail = MagicMock(status_code=500, text="boom")
+    fail.raise_for_status.side_effect = requests.HTTPError("boom")
+    ok = mapbox_response([
+      {"geometry": {"coordinates": [[-126.4, 43.2], [-126.453, 43.252]]}, "distance": 100, "duration": 10,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", side_effect=[fail, ok]) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((-126.453, 43.252))
+    self.assertEqual(get.call_count, 2)
+    self.assertNotIn("waypoints", get.call_args_list[1].kwargs["params"])
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
+    self.assertIsNotNone(self.engine.route)
+
+  def test_missing_or_mismatched_handoff_uses_mapbox(self):
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    engine.last_position, engine.last_bearing = (0, 0), 90
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[0, 0], [0.002, 0]]}, "distance": 200, "duration": 20, "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=response) as get:
+      engine.calculate_route((0.002, 0))
+    self.assertEqual(get.call_count, 1)
+    self.assertNotIn("waypoints", get.call_args.kwargs["params"])
+    self.assertEqual(engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
+
+    # Handoff for a different destination than NavDestination
+    self.values["NavDestination"] = {"latitude": 10.0, "longitude": 10.0}
+    self.engine.last_position = (10.0, 10.0)
+    with patch("requests.get", return_value=response) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((10.0, 10.0))
+    self.assertEqual(get.call_count, 1)
+    self.assertNotIn("waypoints", get.call_args.kwargs["params"])
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
+
+  def test_polyline_hash_change_triggers_recalculate(self):
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[-126.4, 43.2], [-126.453, 43.252]]}, "distance": 100, "duration": 10,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=response) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 1)
+      first_hash = self.engine.requested_polyline_hash
+      alt = "_p~iF~ps|U_ulLnnqC"
+      rivian_rm.write_nav_route_handoff(
+        self.route_file, polyline=alt,
+        destination={"latitude": 43.252, "longitude": -126.453}, updated_at=self.NOW,
+      )
+      self.engine.polyline_recompute_hold = 0
+      self.engine.recompute_hold = 99
+      self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 2)
+      self.assertNotEqual(self.engine.requested_polyline_hash, first_hash)
+      rivian_rm.write_nav_route_handoff(
+        self.route_file, polyline=self.GOOGLE_POLY,
+        destination={"latitude": 43.252, "longitude": -126.453}, updated_at=self.NOW,
+      )
+      self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 2)  # debounced
+      for _ in range(POLYLINE_REROUTE_HOLD):
+        self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 3)
+
+  def test_all_maneuvers_from_constrained_route(self):
+    """Banner steps from a Rivian-matched response fill allManeuvers for nav_guided."""
+    distance = 111.195
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[0, 0], [0, 0.001]]}, "distance": distance, "duration": 10,
+       "bannerInstructions": [{"distanceAlongGeometry": 100, "primary": {
+         "text": "Exit", "type": "off ramp", "modifier": "right"}}]},
+      {"geometry": {"coordinates": [[0, 0.001], [0, 0.0015]]}, "distance": 70.0, "duration": 8,
+       "bannerInstructions": [{"distanceAlongGeometry": 70, "primary": {
+         "text": "Turn right", "type": "turn", "modifier": "right"}}]},
+      {"geometry": {"coordinates": [[0, 0.0015], [0, 0.002]]}, "distance": distance, "duration": 10,
+       "bannerInstructions": []},
+    ])
+    # Point handoff destination at the short equatorial route used by the response
+    self.values["NavDestination"] = {"latitude": 0.002, "longitude": 0.0}
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=self.GOOGLE_POLY,
+      destination={"latitude": 0.002, "longitude": 0.0}, updated_at=self.NOW,
+    )
+    self.engine.last_position = (0.0, 0.0)
+    with patch("requests.get", return_value=response), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((0.0, 0.002))
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_RIVIAN)
+    maneuvers = upcoming_maneuvers(self.engine.route, 0, 0.0, distance)
+    self.assertEqual([(m["type"], m["modifier"]) for m in maneuvers], [
+      ("off ramp", "right"), ("turn", "right"),
+    ])
 
 
 class TestTiles(unittest.TestCase):

@@ -126,13 +126,13 @@ class Bridge:
     # compared with the epoch timestamps in Rivian's frames (the trip tracker's freshness checks) and shown to the user
     self.session = session
     self.tracker = TripTracker()
-    self.writer = DestinationWriter(params)
     self.log = log
     self.status = status
     self.ws_url = ws_url
     self.clock = clock
     self.wall = wall
     self.sleep = sleep
+    self.writer = DestinationWriter(params, clock=wall)
     self._stop: Callable[[], bool] = lambda: False
     self.sub_id = str(uuid.uuid4())
     self.connects: list[float] = []
@@ -156,7 +156,8 @@ class Bridge:
   def update(self) -> None:
     self.tracker.tick(self.wall())
     target = self.tracker.target()
-    change = self.writer.apply(target)
+    # Pass the Rivian Google Maps polyline so navd can match that route; cleared with the trip
+    change = self.writer.apply(target, polyline=self.tracker.active_polyline())
     if change:
       self.log("rivian_bridge.destination", change=change)
     desc = target.describe() if target else "no trip"
