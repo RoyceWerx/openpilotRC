@@ -86,6 +86,7 @@ class NavGuidedDesire:
     # Geometry hints for DesireHelper turn latch / completion
     self.exit_bearing_delta_rad = 0.0
     self.turn_complete = False
+    self.geometry_from_route = False
 
     self._suppressed = False  # latched cancel (opposite blinker / opposing steer)
     self._prev_left_blinker = False
@@ -137,6 +138,7 @@ class NavGuidedDesire:
     self.auto_lane_change = False
     self.auto_turn = False
     self.turn_complete = False
+    self.geometry_from_route = False
 
   def _reset_maneuver_state(self) -> None:
     self._suppressed = False
@@ -292,8 +294,11 @@ class NavGuidedDesire:
     brake_blocks = bool(CS.brakePressed)
     blocked = self._suppressed or brake_blocks
 
+    # Prefer live navRoute geometry (from modeld cache) so exit-bearing completion
+    # tracks the real polyline on comma four / Jetlink — fallback only when absent.
     geom = geometry if (geometry is not None and geometry.valid) else fallback_geometry(maneuver.kind, maneuver.maneuver_modifier)
     self.exit_bearing_delta_rad = geom.exit_bearing_delta_rad
+    self.geometry_from_route = bool(geom.from_route)
 
     # Exit-bearing completion: heading has swept through the geometry turn
     if maneuver.kind == NavManeuverKind.TURN and geom.exit_bearing_delta_rad > 0.1:

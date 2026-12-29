@@ -9,6 +9,7 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import nav_guided_slowdown_cue
 from openpilot.system.ui.lib.application import FontWeight, TextAlignmentVertical
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
@@ -86,7 +87,10 @@ class NavigationPanel(Widget):
     if ng.aboutToFire:
       return 'Auto turn ready'
     if ng.active:
-      return 'Slowing for turn'
+      mtype = ''
+      if sm.valid.get('navInstruction', False):
+        mtype = sm['navInstruction'].maneuverType or ''
+      return nav_guided_slowdown_cue(mtype, float(ng.targetSpeed), is_metric=ui_state.is_metric)
     return ''
 
   def _draw_status(self, rect):

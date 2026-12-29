@@ -25,6 +25,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   NavGuidedTriggerMode,
   NavManeuverKind,
   NavManeuverSide,
+  maneuver_kind_label,
+  nav_guided_slowdown_cue,
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
@@ -593,6 +595,24 @@ class TestNavDesire(OpenpilotTestCase):
     assert d.turn_complete
     assert d.turn_direction == TurnDirection.none
 
+  def test_live_route_geometry_drives_exit_bearing(self):
+    """modeld passes cached navRoute geometry so exit-bearing uses live polyline, not fallback."""
+    d = self._desire(NavGuidedTriggerMode.AUTO)
+    nav = DummyNav("turn", "right", 40.)
+    route, lon, lat, dist = _polyline_right_angle()
+    live = analyze_route_geometry(route, lon, lat, dist)
+    assert live.valid and live.from_route
+    cs = DummyCarState(vEgo=7.)
+    d.update(cs, True, nav, nav_fresh=True, geometry=live, turn_heading_rad=0.05)
+    assert d.geometry_from_route
+    assert d.exit_bearing_delta_rad == live.exit_bearing_delta_rad
+    assert d.turn_direction == TurnDirection.turnRight
+    # Complete against the live angle (not the 90° fallback)
+    d.update(cs, True, nav, nav_fresh=True, geometry=live,
+             turn_heading_rad=EXIT_BEARING_COMPLETE_FRAC * live.exit_bearing_delta_rad + 0.02)
+    assert d.turn_complete
+    assert d.turn_direction == TurnDirection.none
+
 
 class TestNavDesireHelperIntegration(OpenpilotTestCase):
   def _run(self, dh, frames, cs, nav=None, nav_fresh=False, left_edge=False, right_edge=False):
@@ -854,6 +874,25 @@ class TestPlannerNavBlend(OpenpilotTestCase):
     # Inline constant — importing longitudinal_planner pulls acados in this env
     cruise_min = -0.5
     assert TARGET_ACCEL_MIN < cruise_min
+
+
+class TestHudSlowdownCue(OpenpilotTestCase):
+  def test_turn_with_mph(self):
+    assert nav_guided_slowdown_cue("turn", 15.0 * CV.MPH_TO_MS) == "Slowing for turn · 15 mph"
+
+  def test_exit_with_mph(self):
+    assert nav_guided_slowdown_cue("off ramp", 40.0 * CV.MPH_TO_MS) == "Slowing for exit · 40 mph"
+    assert maneuver_kind_label("fork") == "exit"
+    assert maneuver_kind_label("exit") == "exit"
+
+  def test_metric_kmh(self):
+    # 15 mph ≈ 24 km/h
+    cue = nav_guided_slowdown_cue("turn", 15.0 * CV.MPH_TO_MS, is_metric=True)
+    assert cue.startswith("Slowing for turn · ")
+    assert cue.endswith(" km/h")
+
+  def test_no_speed_omits_target(self):
+    assert nav_guided_slowdown_cue("turn", 0.0) == "Slowing for turn"
 
 
 class TestDeadReckonedDistance(OpenpilotTestCase):

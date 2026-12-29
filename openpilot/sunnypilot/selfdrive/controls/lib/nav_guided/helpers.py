@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from enum import IntEnum
 
+from openpilot.common.constants import CV
+
 
 class NavGuidedTriggerMode(IntEnum):
   BLINKER_CONFIRM = 0  # default: slowdown auto; turns / exit LCs wait for blinker or nudge
@@ -179,3 +181,22 @@ def maneuver_direction_int(side: NavManeuverSide) -> int:
   if side == NavManeuverSide.RIGHT:
     return 1
   return 0
+
+
+def maneuver_kind_label(maneuver_type: str | None) -> str:
+  """HUD wording: 'turn' vs 'exit' from Mapbox maneuverType."""
+  mtype = (maneuver_type or "").strip().lower()
+  if mtype in _EXIT_TYPES:
+    return "exit"
+  return "turn"
+
+
+def nav_guided_slowdown_cue(maneuver_type: str | None, target_speed_ms: float, *,
+                            is_metric: bool = False) -> str:
+  """Driver-facing slowdown cue: why + how much (e.g. 'Slowing for turn · 15 mph')."""
+  kind = maneuver_kind_label(maneuver_type)
+  if target_speed_ms > 0.5:
+    if is_metric:
+      return f"Slowing for {kind} · {int(round(target_speed_ms * CV.MS_TO_KPH))} km/h"
+    return f"Slowing for {kind} · {int(round(target_speed_ms * CV.MS_TO_MPH))} mph"
+  return f"Slowing for {kind}"
