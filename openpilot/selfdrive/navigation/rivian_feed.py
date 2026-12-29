@@ -19,9 +19,12 @@ rivian-python-client 2.9.1 (rivian/parallax/proto/navigation.proto). Field numbe
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import math
 import os
 import struct
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, UTC
@@ -30,6 +33,8 @@ from typing import Any
 RIVIAN_DIR = os.environ.get("RIVIAN_DIR", "/data/rivian")
 SESSION_FILE = os.path.join(RIVIAN_DIR, "session.json")
 STATUS_FILE = os.path.join(RIVIAN_DIR, "status.json")
+# Rivian Google Maps polyline handoff for navd (RAM-only; see rivian_route_match.py)
+NAV_ROUTE_FILE = os.environ.get("RIVIAN_NAV_ROUTE_FILE", "/dev/shm/rivian_nav_route.json")
 
 GRAPHQL_GATEWAY = "https://rivian.com/api/gql/gateway/graphql"
 GRAPHQL_WEBSOCKET = "wss://api.rivian.com/gql-consumer-subscriptions/graphql"
@@ -183,8 +188,17 @@ def _charging_stop(buf: bytes) -> dict[str, Any]:
   return out
 
 
+def _leg_polyline(buf: bytes) -> dict[str, Any]:
+  """Trip.leg → {polyline} (Google-encoded). Other leg fields are ignored here."""
+  out: dict[str, Any] = {}
+  for num, wt, val in _fields(buf):
+    if num == 4:
+      out["polyline"] = _text(wt, val) or ""
+  return out
+
+
 def decode_trip_info(raw: bytes) -> dict[str, Any]:
-  out: dict[str, Any] = {"waypoints": []}
+  out: dict[str, Any] = {"waypoints": [], "legs": []}
   for num, wt, val in _fields(raw):
     if num == 1:
       out["tripId"] = _text(wt, val)
@@ -198,6 +212,10 @@ def decode_trip_info(raw: bytes) -> dict[str, Any]:
               out["waypoints"].append(_place(wval))
             elif wnum == 2 and wwt == 2:
               out["waypoints"].append(_charging_stop(wval))
+        elif tnum == 4 and twt == 2:
+          out["legs"].append(_leg_polyline(tval))
+        elif tnum == 10:
+          out["polyline"] = _text(twt, tval) or ""
   return out
 
 
@@ -286,6 +304,9 @@ class TripTracker:
   openpilot's navd routes to a single point, so the comma gets the stop the car is
   driving to next (a place or a charging stop, including chargers Rivian adds), not
   the final destination, and moves on when Rivian's next_stop_index moves.
+
+  Also keeps the Rivian Google Maps polyline (per-leg when available, else the trip
+  outline) so navd can constrain Mapbox Directions to the same roads.
   """
 
   def __init__(self) -> None:
@@ -295,6 +316,8 @@ class TripTracker:
     self.trip_id: str | None = None
     self.last_ts: dict[str, float] = {}
     self._pending_progress: tuple[int, float | None] | None = None
+    self.polyline: str = ""       # trip-level Google-encoded outline
+    self.legs: list[dict[str, Any]] = []
 
   @staticmethod
   def _age(ts: float | None, now: float) -> float:
@@ -334,6 +357,8 @@ class TripTracker:
         self.next_index = None   # a different trip or stop list: progress starts over
       self.stops = stops
       self.trip_id = trip_id
+      self.polyline = decoded.get("polyline") or ""
+      self.legs = [leg for leg in (decoded.get("legs") or []) if isinstance(leg, dict)]
       self.clear_at = None
       if was_empty and self._pending_progress is not None:
         p_idx, p_ts = self._pending_progress
@@ -372,9 +397,10 @@ class TripTracker:
   def tick(self, now: float) -> None:
     if self.clear_at is not None and now >= self.clear_at:
       self.stops, self.next_index, self.clear_at, self.trip_id = [], None, None, None
+      self.polyline, self.legs = "", []
       self._pending_progress = None
 
-  def target(self) -> Target | None:
+  def _next_stop_index(self) -> int | None:
     if not self.stops:
       return None
     n = len(self.stops)
@@ -383,6 +409,26 @@ class TripTracker:
       index = next((i for i, s in enumerate(self.stops) if s.get("status") == "next_stop"), None)
     if index is None:
       index = next((i for i, s in enumerate(self.stops) if s.get("status") != "arrived"), n - 1)
+    return index
+
+  def active_polyline(self) -> str | None:
+    """Google-encoded polyline for the active leg (else the trip outline), or None."""
+    if not self.stops:
+      return None
+    index = self._next_stop_index()
+    if index is not None and index < len(self.legs):
+      leg_poly = self.legs[index].get("polyline") or ""
+      if leg_poly:
+        return leg_poly
+    return self.polyline or None
+
+  def target(self) -> Target | None:
+    if not self.stops:
+      return None
+    index = self._next_stop_index()
+    if index is None:
+      return None
+    n = len(self.stops)
     stop = self.stops[index]
     lat, lon = stop_coords(stop)  # type: ignore[misc]
     if stop.get("type") == "chargingStop":
@@ -400,19 +446,86 @@ class DestinationWriter:
     destination set by hand (RiView Navigate, comma connect) are left alone until the
     Rivian's next stop changes.
   - Clears only a destination this process wrote and that is still there.
+  - Also writes/clears the Rivian Google Maps polyline handoff for navd
+    (`NAV_ROUTE_FILE`). A manual destination never gets a Rivian polyline attached;
+    when the Rivian trip ends the handoff is always cleared.
   """
 
-  def __init__(self, params: Any) -> None:
+  def __init__(self, params: Any, route_file: str = NAV_ROUTE_FILE,
+               clock: Any = None) -> None:
     self.params = params
+    self.route_file = route_file
+    self.clock = clock  # wall-clock for handoff timestamps; default time.time
     self.key: tuple | None = None
     self.written: dict[str, float] | None = None
+    self.polyline_hash: str | None = None
 
-  def apply(self, target: Target | None) -> str | None:
-    """Returns a log-safe description of what changed, or None."""
+  def _now(self) -> float:
+    if self.clock is not None:
+      return float(self.clock())
+    return time.time()  # noqa: TID251 - wall clock stamped into the handoff for navd age checks
+
+  @staticmethod
+  def _polyline_hash(encoded: str) -> str:
+    return hashlib.sha256(encoded.encode()).hexdigest()[:16]
+
+  def _clear_handoff(self) -> None:
+    self.polyline_hash = None
+    try:
+      os.remove(self.route_file)
+    except OSError:
+      pass
+
+  def _write_handoff(self, target: Target, polyline: str) -> None:
+    payload = {
+      "v": 1,
+      "polyline": polyline,
+      "hash": self._polyline_hash(polyline),
+      "destination": {"latitude": target.latitude, "longitude": target.longitude},
+      "tripId": target.trip_id,
+      "updated_at": self._now(),
+      "source": "rivian_bridge",
+    }
+    parent = os.path.dirname(self.route_file)
+    if parent:
+      os.makedirs(parent, exist_ok=True)
+    tmp = self.route_file + ".tmp"
+    with open(tmp, "w") as f:
+      json.dump(payload, f, separators=(",", ":"))
+    os.replace(tmp, self.route_file)
+
+  def _sync_handoff(self, target: Target, polyline: str | None) -> str | None:
+    """Write or clear the Rivian polyline handoff. Returns a log-safe note, or None."""
+    if not polyline:
+      had = self.polyline_hash is not None
+      self._clear_handoff()
+      return "cleared Rivian route polyline (missing from trip)" if had else None
+    h = self._polyline_hash(polyline)
+    if h == self.polyline_hash:
+      return None
+    try:
+      self._write_handoff(target, polyline)
+    except OSError:
+      return None
+    changed = self.polyline_hash is not None
+    self.polyline_hash = h
+    return "updated Rivian route polyline" if changed else "set Rivian route polyline"
+
+  def apply(self, target: Target | None, polyline: str | None = None) -> str | None:
+    """Returns a log-safe description of what changed, or None.
+
+    `polyline` is the Google-encoded Rivian Google Maps route for the active stop.
+    Pass None/empty when the trip has no outline — the handoff is cleared so a
+    manual RiView / comma-connect destination is never constrained by a stale route.
+    """
     if target is None:
       if self.key is None:
+        # Still drop any leftover handoff (e.g. after a crash mid-write)
+        if self.polyline_hash is not None or os.path.exists(self.route_file):
+          self._clear_handoff()
         return None
       self.key = None
+      self._clear_handoff()
       if self.written is not None and self.params.get("NavDestination") == self.written:
         self.params.remove("NavDestination")
         self.written = None
@@ -420,8 +533,12 @@ class DestinationWriter:
       self.written = None
       return "Rivian trip ended; destination wasn't ours anymore, left it"
     if target.key == self.key:
-      return None
+      # Same stop: still refresh the polyline when Rivian reroutes (alternate route / missed turn)
+      note = self._sync_handoff(target, polyline)
+      return note
     dest = {"latitude": target.latitude, "longitude": target.longitude}
     self.params.put("NavDestination", dest, block=True)
     self.key, self.written = target.key, dest
-    return f"set the destination to {target.describe()}"
+    poly_note = self._sync_handoff(target, polyline)
+    msg = f"set the destination to {target.describe()}"
+    return f"{msg}; {poly_note}" if poly_note else msg

@@ -64,8 +64,12 @@ def charger(lat, lon, label="Rivian Adventure Network", status=0, system_added=F
   return f_bytes(2, body)   # WaypointWrapper.charging_stop
 
 
-def trip_info(*waypoints: bytes, trip_id="t1") -> bytes:
+def trip_info(*waypoints: bytes, trip_id="t1", polyline: str | None = None, legs: list[str] | None = None) -> bytes:
   trip = f_double(1, 12345.0) + b"".join(f_bytes(3, w) for w in waypoints)
+  for poly in legs or []:
+    trip += f_bytes(4, f_str(4, poly))
+  if polyline:
+    trip += f_str(10, polyline)
   return f_str(1, trip_id) + f_bytes(3, trip)
 
 

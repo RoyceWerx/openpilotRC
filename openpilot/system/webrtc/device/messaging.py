@@ -14,6 +14,7 @@ from openpilot import jetlink_adapter
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCentering, get_lane_centering
 from openpilot.system.webrtc import opview_slim
 from openpilot.system.webrtc.opview_nav import nav_destination
+from openpilot.selfdrive.navigation.rivian_route_match import NAV_ROUTE_FILE, read_nav_route_handoff
 from openpilot.selfdrive.navigation.rivian_vehicle import LIVE_FILE, read_live
 
 # Rivian power split (RiView's TRUCK/SUV page): 0x1E0 on the car bus carries two torque-like values, rear in bytes 4-5 and
@@ -154,6 +155,10 @@ class CerealOutgoingMessageProxy:
     at = data.get("at")
     # the bridge stamps its frames with the epoch time, so the age is taken on that clock
     data["ageS"] = round(max(time.time() - at, 0.0), 1) if isinstance(at, (int, float)) else None  # noqa: TID251
+    # navd stamps rivian_google_maps vs mapbox_fallback onto the polyline handoff when it routes
+    handoff = read_nav_route_handoff(NAV_ROUTE_FILE)
+    if isinstance(handoff, dict) and handoff.get("routeSource"):
+      data["routeSource"] = handoff["routeSource"]
     self._send("rivianState", data, time.monotonic_ns())
 
   def _jetlink_model_names(self, now: float) -> tuple[str | None, str | None]:

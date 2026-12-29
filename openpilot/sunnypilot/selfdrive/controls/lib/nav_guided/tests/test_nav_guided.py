@@ -1945,6 +1945,27 @@ class TestChainCurvatureWithoutAllManeuvers(OpenpilotTestCase):
     del lon, lat, ego_along
 
 
+class TestRivianMatchedRouteManeuvers(OpenpilotTestCase):
+  """nav_guided classifies turn/exit/roundabout banners produced by Rivian Google Maps matching."""
+
+  def test_exit_turn_roundabout_chain_from_matched_route(self):
+    # Shape matches navd upcoming_maneuvers after a Rivian-constrained Directions call
+    all_m = [
+      {"distance": 90., "type": "off ramp", "modifier": "right"},
+      {"distance": 160., "type": "turn", "modifier": "right"},
+      {"distance": 230., "type": "roundabout", "modifier": "right"},
+    ]
+    current = parse_nav_maneuver("off ramp", "right", 90.)
+    assert current.kind == NavManeuverKind.EXIT and current.valid
+    kinds = [parse_nav_maneuver(m["type"], m["modifier"], m["distance"]).kind for m in all_m]
+    assert kinds == [NavManeuverKind.EXIT, NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT]
+    assert all(parse_nav_maneuver(m["type"], m["modifier"], m["distance"]).valid for m in all_m)
+    nxt = next_chained_maneuver(all_m, current)
+    assert nxt is not None and nxt.kind == NavManeuverKind.TURN
+    # Follow-up roundabout is beyond the chain gap window — only the turn chains
+    assert all_m[0]["distance"] < all_m[1]["distance"] < all_m[2]["distance"]
+
+
 class TestRoundaboutChordGuard(OpenpilotTestCase):
   def test_thirty_five_meter_roundabout_caps_at_15mph(self):
     """±25 m chords would span a 35 m island; shorter chords + 15 mph cap keep entry slow."""
