@@ -207,9 +207,17 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   aTarget @5 :Float32;
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
+  navGuided @8 :NavGuided;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
+  }
+
+  struct NavGuided {
+    enabled @0 :Bool;
+    active @1 :Bool;
+    vTarget @2 :Float32;
+    aTarget @3 :Float32;
   }
 
   struct DynamicExperimentalControlDEPRECATED {
@@ -322,6 +330,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     sccVision @1;
     sccMap @2;
     speedLimitAssist @3;
+    navGuided @4;
   }
 
   struct E2eAlerts {

@@ -5,6 +5,7 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -53,6 +54,7 @@ class DesireHelper:
     self.desire = log.Desire.none
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
+    self.nav_guided = NavGuidedDesire()
     self.lane_turn_direction = TurnDirection.none
     self.turn_frames = 0
     self.turn_repulse = 98  # set by modeld from the desire history length
@@ -66,7 +68,8 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
+             nav_instruction=None, nav_fresh: bool = False):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -77,10 +80,22 @@ class DesireHelper:
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
     self.prev_steering_pressed = carstate.steeringPressed
 
-    # Lane turn controller update
+    # Lane turn controller update (blinker-based, stock EVPilot path)
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
+
+    # Nav-guided turns / exit lane changes (same DesireHelper → modeld path for Jetlink + fallback)
+    self.nav_guided.update(
+      carstate, lateral_active, nav_instruction,
+      blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
+      left_edge=left_edge_detected, right_edge=right_edge_detected,
+      nav_fresh=nav_fresh,
+    )
+    if self.nav_guided.turn_direction != TurnDirection.none:
+      # Nav turn overrides blinker lane-turn when both agree or nav is hands-free
+      self.lane_turn_direction = self.nav_guided.turn_direction
+
     self.turn_cooldown = max(0., self.turn_cooldown - DT_MDL)
     turn_signalled = self.lane_turn_direction != TurnDirection.none
     if not turn_signalled:
@@ -91,20 +106,33 @@ class DesireHelper:
     if self.turn_suppressed:
       self.lane_turn_direction = TurnDirection.none
 
+    # Nav hands-free exit LC: treat as a virtual blinker for the state machine
+    nav_lc = self.nav_guided.lane_change_direction
+    nav_lc_active = nav_lc != LaneChangeDirection.none
+    effective_one_blinker = one_blinker or nav_lc_active
+    if nav_lc_active and not one_blinker:
+      # Hands-free: no physical blinker; keep direction from nav
+      effective_blinker_direction = nav_lc
+    else:
+      effective_blinker_direction = self.get_lane_change_direction(carstate) if one_blinker else LaneChangeDirection.none
+
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
     else:
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      # Rising edge: physical blinker OR hands-free nav exit entering the window
+      blinker_rising = effective_one_blinker and not self.prev_one_blinker
+      if self.lane_change_state == LaneChangeState.off and blinker_rising and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
-        # Initialize lane change direction to prevent UI alert flicker
-        self.lane_change_direction = self.get_lane_change_direction(carstate)
+        self.lane_change_direction = effective_blinker_direction if effective_blinker_direction != LaneChangeDirection.none else nav_lc
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
-        # Update lane change direction
-        self.lane_change_direction = self.get_lane_change_direction(carstate)
+        if one_blinker:
+          self.lane_change_direction = self.get_lane_change_direction(carstate)
+        elif nav_lc_active:
+          self.lane_change_direction = nav_lc
 
         torque_applied = self.steering_pressed and \
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
@@ -118,11 +146,14 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        if not one_blinker or below_lane_change_speed:
+        # Nav-assisted auto start: hands-free exit, or blinker-confirm with matching blinker
+        nav_auto = nav_lc_active and self.nav_guided.auto_lane_change and not self.alc.lane_change_blocked
+
+        if not effective_one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
-        elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
+        elif (torque_applied or self.alc.auto_lane_change_allowed or nav_auto) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
@@ -131,14 +162,17 @@ class DesireHelper:
 
         if lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
-          if one_blinker:
+          if effective_one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange
-            self.lane_change_direction = self.get_lane_change_direction(carstate)
+            if one_blinker:
+              self.lane_change_direction = self.get_lane_change_direction(carstate)
+            elif nav_lc_active:
+              self.lane_change_direction = nav_lc
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
 
-    self.prev_one_blinker = one_blinker and lateral_active
+    self.prev_one_blinker = effective_one_blinker and lateral_active
 
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1

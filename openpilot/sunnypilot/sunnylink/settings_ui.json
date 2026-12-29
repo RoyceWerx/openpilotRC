@@ -2086,6 +2086,72 @@
               ]
             },
             {
+              "key": "NavGuidedDriving",
+              "widget": "toggle",
+              "title": "Nav-Guided Driving",
+              "description": "When Rivian navigation is active, slow for upcoming turns and exits, and request turn or exit lane-change desires. Stays Level 2 \u2014 blind-spot, road-edge, and driver override still apply. Off matches stock EVPilot when navigation is missing or stale.",
+              "visibility": [
+                {
+                  "type": "capability",
+                  "field": "device_type",
+                  "equals": "mici"
+                },
+                {
+                  "type": "not",
+                  "condition": {
+                    "type": "capability",
+                    "field": "is_sp_release",
+                    "equals": true
+                  }
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "param",
+                  "key": "NavigationEnabled",
+                  "equals": true
+                }
+              ]
+            },
+            {
+              "key": "NavGuidedTriggerMode",
+              "widget": "multiple_button",
+              "title": "Nav-Guided Trigger Mode",
+              "description": "Blinker-confirm (default): pre-turn slowdown is automatic; turns and exit lane changes wait for your turn signal or a steering nudge. Hands-free: fires the turn or exit lane change once inside the safe distance and speed window, if all safety checks pass.",
+              "options": [
+                {
+                  "value": 0,
+                  "label": "Blinker-confirm"
+                },
+                {
+                  "value": 1,
+                  "label": "Hands-free"
+                }
+              ],
+              "visibility": [
+                {
+                  "type": "capability",
+                  "field": "device_type",
+                  "equals": "mici"
+                },
+                {
+                  "type": "not",
+                  "condition": {
+                    "type": "capability",
+                    "field": "is_sp_release",
+                    "equals": true
+                  }
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "param",
+                  "key": "NavGuidedDriving",
+                  "equals": true
+                }
+              ]
+            },
+            {
               "key": "ShowDebugInfo",
               "widget": "toggle",
               "title": "UI Debug Mode"

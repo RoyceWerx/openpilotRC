@@ -20,7 +20,7 @@ from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
 from openpilot.system.ui.widgets.list_view import button_item
 
 from openpilot.system.ui.sunnypilot.widgets.html_render import HtmlModalSP
-from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, multiple_button_item_sp
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.riview_dialog import RiViewDialog
 
 PREBUILT_PATH = os.path.join(Paths.comma_home(), "prebuilt") if PC else "/data/openpilot/prebuilt"
@@ -55,6 +55,22 @@ class DeveloperLayoutSP(DeveloperLayout):
                                            "and driving display while driving. Anyone on that network can view the stream while this is on. " +
                                            "Takes effect the next time the car is turned on."), param="OpviewEnabled")
 
+    self.nav_guided_toggle = toggle_item_sp(
+      tr("Nav-Guided Driving"),
+      tr("When Rivian navigation is active, slow for upcoming turns and exits, and request turn or exit lane-change desires. "
+         "Stays Level 2 — blind-spot, road-edge, and driver override still apply."),
+      param="NavGuidedDriving",
+    )
+
+    self.nav_guided_mode = multiple_button_item_sp(
+      tr("Nav-Guided Trigger Mode"),
+      tr("Blinker-confirm (default): pre-turn slowdown is automatic; turns and exit lane changes wait for your turn signal "
+         "or a steering nudge. Hands-free: fires once inside the safe distance and speed window if safety checks pass."),
+      [tr("Blinker-confirm"), tr("Hands-free")],
+      selected_index=int(ui_state.params.get("NavGuidedTriggerMode", return_default=True) or 0),
+      param="NavGuidedTriggerMode",
+    )
+
     self.riview_btn = button_item(tr("RiView on Your Phone"), tr("OPEN"),
                                   tr("A QR code to open RiView on a phone on the same network, and the app's download."),
                                   callback=lambda: gui_app.push_widget(RiViewDialog()))
@@ -66,7 +82,7 @@ class DeveloperLayoutSP(DeveloperLayout):
     self.rivian_login = rivian_login_item()
 
     self.items: list = [self.show_advanced_controls, self.enable_github_runner_toggle, self.enable_copyparty_toggle, self.opview_toggle, self.riview_btn,
-                        self.prebuilt_toggle, self.error_log_btn, self.rivian_login,]
+                        self.nav_guided_toggle, self.nav_guided_mode, self.prebuilt_toggle, self.error_log_btn, self.rivian_login,]
 
   @staticmethod
   def _on_prebuilt_toggled(state):
