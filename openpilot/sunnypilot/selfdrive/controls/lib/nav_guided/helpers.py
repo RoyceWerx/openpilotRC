@@ -16,7 +16,9 @@ from enum import IntEnum
 
 class NavGuidedTriggerMode(IntEnum):
   BLINKER_CONFIRM = 0  # default: slowdown auto; turns / exit LCs wait for blinker or nudge
-  HANDS_FREE = 1       # auto-fire turn / exit LC once inside the safe window
+  AUTO = 1             # auto-fire turn / exit LC once inside the safe window (Level 2)
+  # Back-compat alias used by older tests / docs
+  HANDS_FREE = 1
 
 
 class NavManeuverKind(IntEnum):
@@ -125,3 +127,12 @@ def nav_instruction_fresh(sm, service: str = "navInstruction", max_age: float = 
     return ((now if now is not None else time.monotonic()) - recv) <= max_age
   except Exception:
     return False
+
+
+def maneuver_direction_int(side: NavManeuverSide) -> int:
+  """HUD cereal: -1 left, 0 none, +1 right."""
+  if side == NavManeuverSide.LEFT:
+    return -1
+  if side == NavManeuverSide.RIGHT:
+    return 1
+  return 0

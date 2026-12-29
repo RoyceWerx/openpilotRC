@@ -65,8 +65,8 @@ class DeveloperLayoutSP(DeveloperLayout):
     self.nav_guided_mode = multiple_button_item_sp(
       tr("Nav-Guided Trigger Mode"),
       tr("Blinker-confirm (default): pre-turn slowdown is automatic; turns and exit lane changes wait for your turn signal "
-         "or a steering nudge. Hands-free: fires once inside the safe distance and speed window if safety checks pass."),
-      [tr("Blinker-confirm"), tr("Hands-free")],
+         "or a steering nudge. Auto: fires once inside the safe distance and speed window if safety checks pass (Level 2)."),
+      [tr("Blinker-confirm"), tr("Auto")],
       selected_index=int(ui_state.params.get("NavGuidedTriggerMode", return_default=True) or 0),
       param="NavGuidedTriggerMode",
     )
@@ -136,3 +136,11 @@ class DeveloperLayoutSP(DeveloperLayout):
     self.riview_btn.set_visible(show_advanced and ui_state.params.get_bool("OpviewEnabled"))
     self.enable_github_runner_toggle.set_visible(show_advanced and not self._is_release_branch)
     self.error_log_btn.set_visible(not self._is_release_branch)
+
+    # Gate nav-guided on NavigationEnabled; hide/disable trigger mode when NavGuidedDriving is off
+    nav_on = ui_state.params.get_bool("NavigationEnabled")
+    guided_on = ui_state.params.get_bool("NavGuidedDriving")
+    self.nav_guided_toggle.set_visible(nav_on)
+    self.nav_guided_toggle.action_item.set_enabled(nav_on)
+    self.nav_guided_mode.set_visible(nav_on and guided_on)
+    self.nav_guided_mode.action_item.set_enabled(nav_on and guided_on)

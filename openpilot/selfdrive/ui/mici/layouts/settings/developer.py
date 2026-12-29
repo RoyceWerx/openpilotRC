@@ -91,10 +91,10 @@ class DeveloperLayoutMici(NavScroller):
                                               description="Slow for upcoming turns and exits from Rivian navigation,\n" +
                                                           "and request turn or exit lane-change desires. Level 2 only.")
     self._nav_guided_mode = BigMultiParamToggle("nav-guided trigger", "NavGuidedTriggerMode",
-                                                ["blinker-confirm", "hands-free"],
+                                                ["blinker-confirm", "auto"],
                                                 description="Blinker-confirm: slowdown is automatic; turns and exits\n" +
                                                             "wait for your signal or a steering nudge.\n" +
-                                                            "Hands-free: fires once inside the safe window.")
+                                                            "Auto: fires once inside the safe window (Level 2).")
     self._nav_guided_toggle.set_visible(lambda: ui_state.params.get_bool("NavigationEnabled"))
     self._nav_guided_mode.set_visible(lambda: ui_state.params.get_bool("NavigationEnabled") and
                                               ui_state.params.get_bool("NavGuidedDriving"))

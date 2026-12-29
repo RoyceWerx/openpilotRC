@@ -72,6 +72,23 @@ class NavigationPanel(Widget):
       return 'Waiting for route'
     return 'Waiting for GPS' if latest_gps_source(ui_state.sm) is None else 'Getting route'
 
+  def _nav_guided_cue(self) -> str:
+    """Minimal Level-2 cue from longitudinalPlanSP.navGuided when the feature is active."""
+    sm = ui_state.sm
+    if 'longitudinalPlanSP' not in sm.seen or not sm.valid.get('longitudinalPlanSP', False):
+      return ''
+    ng = sm['longitudinalPlanSP'].navGuided
+    if not ng.enabled:
+      return ''
+    if ng.awaitingConfirm:
+      side = 'left' if ng.maneuverDirection < 0 else 'right' if ng.maneuverDirection > 0 else ''
+      return f'Signal {side}' if side else 'Signal to turn'
+    if ng.aboutToFire:
+      return 'Auto turn ready'
+    if ng.active:
+      return 'Slowing for turn'
+    return ''
+
   def _draw_status(self, rect):
     """What the map is waiting on, in place of the map."""
     statuses = (
@@ -117,6 +134,10 @@ class NavigationPanel(Widget):
     else:
       self._draw_status(map_rect)
     if self.routing:
+      cue = self._nav_guided_cue()
+      if cue:
+        gui_label(rl.Rectangle(x+9, y+rect.height-72, rect.width-18, 24), cue, 20, self._accent, FontWeight.MEDIUM,
+                  alignment_vertical=TextAlignmentVertical.TOP)
       seconds = max(0, instruction.timeRemaining)
       remaining = max(0, instruction.distanceRemaining)
       self._eta_label.set_text(f'{max(1, round(seconds / 60))} min / {format_distance(remaining)}')

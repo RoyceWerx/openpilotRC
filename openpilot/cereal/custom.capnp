@@ -218,6 +218,11 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     active @1 :Bool;
     vTarget @2 :Float32;
     aTarget @3 :Float32;
+    awaitingConfirm @4 :Bool;   # blinker-confirm: in window, waiting for signal/nudge
+    aboutToFire @5 :Bool;       # Auto mode: about to request turn / exit LC
+    maneuverDirection @6 :Int8; # -1 left, 0 none, +1 right
+    maneuverDistance @7 :Float32;
+    targetSpeed @8 :Float32;    # geometry-aware entry speed (m/s)
   }
 
   struct DynamicExperimentalControlDEPRECATED {

@@ -2117,7 +2117,7 @@
               "key": "NavGuidedTriggerMode",
               "widget": "multiple_button",
               "title": "Nav-Guided Trigger Mode",
-              "description": "Blinker-confirm (default): pre-turn slowdown is automatic; turns and exit lane changes wait for your turn signal or a steering nudge. Hands-free: fires the turn or exit lane change once inside the safe distance and speed window, if all safety checks pass.",
+              "description": "Blinker-confirm (default): pre-turn slowdown is automatic; turns and exit lane changes wait for your turn signal or a steering nudge. Auto: fires the turn or exit lane change once inside the safe distance and speed window, if all safety checks pass. Stays Level 2.",
               "options": [
                 {
                   "value": 0,
@@ -2125,7 +2125,7 @@
                 },
                 {
                   "value": 1,
-                  "label": "Hands-free"
+                  "label": "Auto"
                 }
               ],
               "visibility": [

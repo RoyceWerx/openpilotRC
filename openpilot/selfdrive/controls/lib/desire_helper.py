@@ -5,7 +5,7 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire, EXIT_BEARING_STARTED_FRAC
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -91,9 +91,10 @@ class DesireHelper:
       blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
       left_edge=left_edge_detected, right_edge=right_edge_detected,
       nav_fresh=nav_fresh,
+      turn_heading_rad=self.turn_heading,
     )
     if self.nav_guided.turn_direction != TurnDirection.none:
-      # Nav turn overrides blinker lane-turn when both agree or nav is hands-free
+      # Nav turn overrides blinker lane-turn when both agree or nav is Auto
       self.lane_turn_direction = self.nav_guided.turn_direction
 
     self.turn_cooldown = max(0., self.turn_cooldown - DT_MDL)
@@ -106,12 +107,12 @@ class DesireHelper:
     if self.turn_suppressed:
       self.lane_turn_direction = TurnDirection.none
 
-    # Nav hands-free exit LC: treat as a virtual blinker for the state machine
+    # Nav Auto exit LC: treat as a virtual blinker for the state machine
     nav_lc = self.nav_guided.lane_change_direction
     nav_lc_active = nav_lc != LaneChangeDirection.none
     effective_one_blinker = one_blinker or nav_lc_active
     if nav_lc_active and not one_blinker:
-      # Hands-free: no physical blinker; keep direction from nav
+      # Auto mode: no physical blinker; keep direction from nav
       effective_blinker_direction = nav_lc
     else:
       effective_blinker_direction = self.get_lane_change_direction(carstate) if one_blinker else LaneChangeDirection.none
@@ -121,7 +122,7 @@ class DesireHelper:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
     else:
-      # Rising edge: physical blinker OR hands-free nav exit entering the window
+      # Rising edge: physical blinker OR Auto nav exit entering the window
       blinker_rising = effective_one_blinker and not self.prev_one_blinker
       if self.lane_change_state == LaneChangeState.off and blinker_rising and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
@@ -146,7 +147,7 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        # Nav-assisted auto start: hands-free exit, or blinker-confirm with matching blinker
+        # Nav-assisted auto start: Auto exit, or blinker-confirm with matching blinker
         nav_auto = nav_lc_active and self.nav_guided.auto_lane_change and not self.alc.lane_change_blocked
 
         if not effective_one_blinker or below_lane_change_speed:
@@ -180,6 +181,10 @@ class DesireHelper:
       yaw_rate = v_ego * math.tan(math.radians(carstate.steeringAngleDeg) / TURN_HEADING_STEER_RATIO) / TURN_HEADING_WHEELBASE
       self.turn_heading += turn_sign * yaw_rate * DT_MDL
       if self.turn_heading > TURN_STARTED_HEADING or abs(carstate.steeringAngleDeg) > TURN_STARTED_ANGLE:
+        self.turn_started = True
+      # Geometry exit-bearing: latch started once we've swept most of the planned turn angle
+      exit_delta = self.nav_guided.exit_bearing_delta_rad
+      if exit_delta > 0.1 and self.turn_heading >= EXIT_BEARING_STARTED_FRAC * exit_delta:
         self.turn_started = True
       before_turn = not self.turn_started and abs(carstate.steeringAngleDeg) < TURN_REPULSE_MAX_ANGLE
       if self.turn_frames >= min(self.turn_repulse, TURN_REPULSE_INTERVAL) and before_turn:

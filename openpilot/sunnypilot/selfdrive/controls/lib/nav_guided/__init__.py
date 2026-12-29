@@ -10,6 +10,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   NavManeuverSide,
   parse_nav_maneuver,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  RouteGeometry,
+  analyze_route_geometry,
+  fallback_geometry,
+  target_speed_from_geometry,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
 
@@ -19,5 +25,9 @@ __all__ = [
   "NavGuidedTriggerMode",
   "NavManeuverKind",
   "NavManeuverSide",
+  "RouteGeometry",
+  "analyze_route_geometry",
+  "fallback_geometry",
   "parse_nav_maneuver",
+  "target_speed_from_geometry",
 ]

@@ -147,12 +147,17 @@ class LongitudinalPlannerSP:
     sccMap.enabled = self.scc.map.is_enabled
     sccMap.active = self.scc.map.is_active
 
-    # Nav-guided slowdown
+    # Nav-guided slowdown + HUD cues
     navGuided = longitudinalPlanSP.navGuided
     navGuided.enabled = self.nav_guided.is_enabled
     navGuided.active = self.nav_guided.is_active
     navGuided.vTarget = float(self.nav_guided.output_v_target)
     navGuided.aTarget = float(self.nav_guided.output_a_target)
+    navGuided.awaitingConfirm = bool(self.nav_guided.awaiting_confirm)
+    navGuided.aboutToFire = bool(self.nav_guided.about_to_fire)
+    navGuided.maneuverDirection = int(self.nav_guided.maneuver_direction)
+    navGuided.maneuverDistance = float(self.nav_guided.maneuver_distance)
+    navGuided.targetSpeed = float(self.nav_guided.target_speed)
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit
