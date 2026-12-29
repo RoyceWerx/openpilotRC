@@ -24,6 +24,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
+# Match LongitudinalPlanner.A_CRUISE_MIN without importing the planner (circular).
+A_CRUISE_MIN = -0.5
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   analyze_route_geometry,
@@ -32,6 +34,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   target_speed_from_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  FrozenDistanceTracker,
   NavGuidedTriggerMode,
   NavManeuverKind,
   NavManeuverSide,
@@ -40,19 +43,30 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   parse_nav_maneuver,
 )
 
-# Start decelerating this far from the maneuver (m) — widened for sharp geometry in desire.py
+# Reference start distances (used as floors/ceilings around the speed-dependent plan)
 TURN_SLOWDOWN_START_M = 160.0
 EXIT_SLOWDOWN_START_M = 320.0
+# Heavy exit decel only this close — LC window opens earlier (see desire.EXIT_LC_MAX_M)
+EXIT_HEAVY_DECEL_M = 120.0
+# In-lane gentle floor before the heavy window (keep highway travel lane near cruise)
+EXIT_GENTLE_FLOOR = 55.0 * CV.MPH_TO_MS
 
 # Legacy fixed targets kept for tests / fallback reference
 TURN_TARGET_SPEED = 15.0 * CV.MPH_TO_MS
 EXIT_TARGET_SPEED = 40.0 * CV.MPH_TO_MS
 
-# Comfortable longitudinal limits (aligned with SCC-Map style)
-TARGET_ACCEL_MIN = -1.2   # m/s^2
+# Comfortable longitudinal limits.
+# Planning accel uses |A_CRUISE_MIN| so start distance isn't undershot when the
+# cruise law (capped at -0.5) is the path that actually decelerates.
+TARGET_ACCEL_MIN = -1.2   # m/s^2 — allowed seed into MPC; cruise law still uses A_CRUISE_MIN
 TARGET_JERK_MIN = -0.6    # m/s^3
 RELEASE_ACCEL = 0.4       # m/s^2 soft release when maneuver ends / nav goes stale
+RELEASE_RAMP_S = 2.0      # multi-frame soft release duration
 MIN_SLOWDOWN_SPEED = 5.0 * CV.MPH_TO_MS
+# Between cruise-law |A_CRUISE_MIN| (0.5) and TARGET_ACCEL_MIN (1.2): early enough
+# that a 55 mph turn / 75 mph exit doesn't undershoot when MPC + cruise share the work.
+SLOWDOWN_PLAN_ACCEL = 0.8
+SLOWDOWN_START_BUFFER_M = 40.0
 
 TARGET_OFFSET_S = 1.0
 NAV_STALE_S = 3.0
@@ -60,8 +74,19 @@ NAV_STALE_S = 3.0
 # Desire-window distances mirrored for HUD awaitingConfirm / aboutToFire
 TURN_DESIRE_MAX_M = 90.0
 TURN_DESIRE_MIN_M = 2.0
-EXIT_LC_MAX_M = 250.0
+EXIT_LC_MAX_M = 400.0
 EXIT_LC_MIN_M = 40.0
+
+
+def slowdown_start_distance(v_ego: float, v_target: float, *,
+                            floor_m: float, ceiling_m: float,
+                            a_comfort: float = SLOWDOWN_PLAN_ACCEL,
+                            buffer_m: float = SLOWDOWN_START_BUFFER_M) -> float:
+  """Speed-dependent start distance so 55 mph turns / 75 mph exits don't undershoot."""
+  if v_ego <= v_target or a_comfort <= 1e-3:
+    return floor_m
+  needed = (v_ego ** 2 - v_target ** 2) / (2.0 * a_comfort) + buffer_m
+  return float(np.clip(needed, floor_m, ceiling_m))
 
 
 def _required_decel(v_ego: float, v_target: float, distance: float) -> float:
@@ -72,21 +97,24 @@ def _required_decel(v_ego: float, v_target: float, distance: float) -> float:
 
 
 def compute_nav_slowdown_target(v_ego: float, a_ego: float, distance: float,
-                                v_maneuver: float, start_distance: float) -> tuple[float, float]:
-  """Return (v_target, a_target) for a comfortable approach, or (unset, 0) if none."""
+                                v_maneuver: float, start_distance: float,
+                                a_prev_cmd: float = 0.0) -> tuple[float, float]:
+  """Return (v_target, a_target) for a comfortable approach, or (unset, 0) if none.
+
+  Jerk-limits a_target against the previous *commanded* a_target (not noisy a_ego).
+  """
+  del a_ego  # intentionally unused — jerk limit uses a_prev_cmd
   if distance < 0. or distance > start_distance or v_ego <= v_maneuver + 0.3:
     return V_CRUISE_UNSET, 0.0
 
   approach_distance = max(distance - max(v_maneuver, 1.0) * TARGET_OFFSET_S, 0.5)
   a_needed = _required_decel(v_ego, v_maneuver, approach_distance)
   a_cmd = max(a_needed, TARGET_ACCEL_MIN)
-  a_jerk_limited = max(a_cmd, a_ego + TARGET_JERK_MIN * DT_MDL * 20)
+  a_jerk_limited = max(a_cmd, a_prev_cmd + TARGET_JERK_MIN * DT_MDL)
   a_jerk_limited = max(a_jerk_limited, TARGET_ACCEL_MIN)
 
   horizon = 4.0
   v_proj = max(v_ego + a_jerk_limited * horizon, v_maneuver, MIN_SLOWDOWN_SPEED)
-  if a_needed > TARGET_ACCEL_MIN * 0.5:
-    v_proj = max(v_maneuver, min(v_proj, v_ego + a_jerk_limited * horizon))
 
   return float(v_proj), float(a_jerk_limited)
 
@@ -106,7 +134,10 @@ class NavGuidedSlowdown:
     self.is_active = False
     self.v_target = V_CRUISE_UNSET
     self.a_target = 0.0
+    self._prev_a_cmd = 0.0
     self._releasing = False
+    self._release_elapsed_s = 0.0
+    self._release_v0 = V_CRUISE_UNSET
 
     # HUD / cereal status
     self.awaiting_confirm = False
@@ -116,6 +147,9 @@ class NavGuidedSlowdown:
     self.target_speed = 0.0
     self.geometry_turn_angle_deg = 0.0
     self.geometry_from_route = False
+
+    self._frozen = FrozenDistanceTracker()
+    self._maneuver_key = None
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -138,30 +172,44 @@ class NavGuidedSlowdown:
   def _reset_output(self) -> None:
     self.v_target = V_CRUISE_UNSET
     self.a_target = 0.0
+    self._prev_a_cmd = 0.0
     self.is_active = False
     self._releasing = False
+    self._release_elapsed_s = 0.0
+    self._release_v0 = V_CRUISE_UNSET
     self.output_v_target = V_CRUISE_UNSET
     self.output_a_target = 0.0
     self._clear_hud()
 
   def _begin_or_continue_release(self, v_ego: float, v_cruise: float) -> bool:
-    """Ramp toward cruise instead of snapping. Returns True while still releasing."""
+    """Multi-frame ramp toward cruise. Returns True while still releasing."""
     if not (self.is_active or self._releasing):
       return False
     if v_ego + 0.8 >= v_cruise:
       self._reset_output()
       return False
 
-    self._releasing = True
+    if not self._releasing:
+      self._releasing = True
+      self._release_elapsed_s = 0.0
+      base = self.v_target if self.v_target < V_CRUISE_UNSET - 1.0 else v_ego
+      self._release_v0 = float(min(base, v_cruise))
+
     self.is_active = False
+    self._release_elapsed_s += DT_MDL
+    progress = min(1.0, self._release_elapsed_s / RELEASE_RAMP_S)
     self.a_target = RELEASE_ACCEL
-    base = self.v_target if self.v_target < V_CRUISE_UNSET - 1.0 else v_ego
-    self.v_target = min(v_cruise, max(base, v_ego) + RELEASE_ACCEL * 4.0)
+    self.v_target = self._release_v0 + (v_cruise - self._release_v0) * progress
+    self.v_target = min(v_cruise, max(self.v_target, v_ego))
+    self._prev_a_cmd = self.a_target
     self.output_v_target = self.v_target
     self.output_a_target = self.a_target
-    # HUD: no longer actively guiding
     self.awaiting_confirm = False
     self.about_to_fire = False
+
+    if progress >= 1.0 - 1e-6:
+      self._reset_output()
+      return False
     return True
 
   def _resolve_geometry(self, sm, maneuver):
@@ -208,22 +256,43 @@ class NavGuidedSlowdown:
     now = now if now is not None else time.monotonic()
 
     self.is_enabled = bool(self.enabled and long_enabled)
-    if not self.is_enabled or long_override:
+
+    # Gas override: never leave a v_target < v_cruise under the driver's foot
+    if long_override:
+      self._reset_output()
+      self._frozen.reset()
+      self._maneuver_key = None
+      return
+
+    if not self.is_enabled:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
       return
 
     if not nav_instruction_fresh(sm, max_age=NAV_STALE_S, now=now):
-      # Smooth ramp-out when nav drops mid-approach (no abrupt cruise snap)
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
+      self._frozen.reset()
+      self._maneuver_key = None
       return
 
     ni = sm["navInstruction"]
     maneuver = parse_nav_maneuver(ni.maneuverType, ni.maneuverModifier, ni.maneuverDistance)
     if not maneuver.valid:
+      if self._begin_or_continue_release(v_ego, v_cruise):
+        return
+      self._reset_output()
+      self._frozen.reset()
+      self._maneuver_key = None
+      return
+
+    if self._maneuver_key != maneuver.key:
+      self._maneuver_key = maneuver.key
+      self._frozen.reset()
+
+    if self._frozen.update(maneuver.distance, v_ego, DT_MDL):
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
       self._reset_output()
@@ -234,14 +303,18 @@ class NavGuidedSlowdown:
     self.geometry_from_route = geom.from_route
 
     v_maneuver = target_speed_from_geometry(maneuver.kind, geom, maneuver.maneuver_modifier)
+
     if maneuver.kind == NavManeuverKind.TURN:
-      start_m = TURN_SLOWDOWN_START_M
-      if geom.is_sharp:
-        start_m = max(start_m, 200.0)
+      floor_m = 100.0 if geom.is_gentle else TURN_SLOWDOWN_START_M
+      ceiling_m = 420.0 if geom.is_sharp else 360.0
+      start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
     elif maneuver.kind == NavManeuverKind.EXIT:
-      start_m = EXIT_SLOWDOWN_START_M
-      if geom.is_gentle:
-        start_m = min(start_m, 220.0)  # don't start slowing a gentle fork too early
+      # Cap in-lane slowdown gently until close enough for the ramp / post-LC
+      if maneuver.distance > EXIT_HEAVY_DECEL_M:
+        v_maneuver = max(v_maneuver, EXIT_GENTLE_FLOOR)
+      floor_m = 160.0 if geom.is_gentle else 200.0
+      ceiling_m = max(EXIT_SLOWDOWN_START_M, 480.0)
+      start_m = slowdown_start_distance(v_ego, v_maneuver, floor_m=floor_m, ceiling_m=ceiling_m)
     else:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
@@ -251,9 +324,10 @@ class NavGuidedSlowdown:
     CS = sm["carState"]
     self._update_hud(maneuver, v_maneuver, CS)
 
-    v_t, a_t = compute_nav_slowdown_target(v_ego, a_ego, maneuver.distance, v_maneuver, start_m)
+    v_t, a_t = compute_nav_slowdown_target(
+      v_ego, a_ego, maneuver.distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,
+    )
     if v_t >= V_CRUISE_UNSET - 1.0 or not math.isfinite(v_t) or v_t >= v_cruise:
-      # Still approaching but no need to slow — keep HUD, clear speed target smoothly
       if self.is_active or self._releasing:
         if self._begin_or_continue_release(v_ego, v_cruise):
           return
@@ -261,13 +335,16 @@ class NavGuidedSlowdown:
       self.output_a_target = 0.0
       self.is_active = False
       self._releasing = False
+      self._prev_a_cmd = 0.0
       self.v_target = V_CRUISE_UNSET
       self.a_target = 0.0
       return
 
     self._releasing = False
+    self._release_elapsed_s = 0.0
     self.v_target = v_t
     self.a_target = a_t
+    self._prev_a_cmd = a_t
     self.is_active = True
     self.output_v_target = v_t
     self.output_a_target = a_t

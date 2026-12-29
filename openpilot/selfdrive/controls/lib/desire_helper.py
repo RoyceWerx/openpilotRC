@@ -147,8 +147,12 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        # Nav-assisted auto start: Auto exit, or blinker-confirm with matching blinker
-        nav_auto = nav_lc_active and self.nav_guided.auto_lane_change and not self.alc.lane_change_blocked
+        # Nav Auto exit only: never bypass ALC in blinker-confirm, and never
+        # re-fire after a completed LC while still inside the exit window.
+        nav_auto = (
+          nav_lc_active and self.nav_guided.auto_lane_change and
+          not self.alc.lane_change_blocked and not self.alc.prev_lane_change
+        )
 
         if not effective_one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
@@ -157,18 +161,23 @@ class DesireHelper:
         elif (torque_applied or self.alc.auto_lane_change_allowed or nav_auto) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
+          # Latch immediately so a return to preLaneChange in the same exit
+          # window cannot chain a second nav Auto LC toward the shoulder.
+          # prev_lane_change also gates nav_auto while ALC remembers the episode.
+          if nav_lc_active:
+            self.nav_guided.mark_exit_lc_done()
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
 
         if lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
-          if effective_one_blinker:
+          # After a nav exit LC, go off unless a physical blinker is still held
+          # (stock preLaneChange). nav_guided already latched exit_lc_done on start,
+          # so Auto will not re-enter via a virtual blinker inside the same window.
+          if one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange
-            if one_blinker:
-              self.lane_change_direction = self.get_lane_change_direction(carstate)
-            elif nav_lc_active:
-              self.lane_change_direction = nav_lc
+            self.lane_change_direction = self.get_lane_change_direction(carstate)
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none

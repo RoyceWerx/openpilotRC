@@ -85,6 +85,9 @@ sections:
     - $ref: '#/macros/release_branches_hide'
     enablement:
     - type: param
+      key: NavigationEnabled
+      equals: true
+    - type: param
       key: NavGuidedDriving
       equals: true
   - key: ShowDebugInfo

@@ -95,9 +95,13 @@ class DeveloperLayoutMici(NavScroller):
                                                 description="Blinker-confirm: slowdown is automatic; turns and exits\n" +
                                                             "wait for your signal or a steering nudge.\n" +
                                                             "Auto: fires once inside the safe window (Level 2).")
-    self._nav_guided_toggle.set_visible(lambda: ui_state.params.get_bool("NavigationEnabled"))
-    self._nav_guided_mode.set_visible(lambda: ui_state.params.get_bool("NavigationEnabled") and
-                                              ui_state.params.get_bool("NavGuidedDriving"))
+    # Combined visibility: release-gated AND NavigationEnabled / NavGuidedDriving.
+    # Do NOT put these in the release_blocked_toggles bool loop — that overwrites lambdas.
+    self._nav_guided_toggle.set_visible(
+      lambda: (not ui_state.is_release) and ui_state.params.get_bool("NavigationEnabled"))
+    self._nav_guided_mode.set_visible(
+      lambda: (not ui_state.is_release) and ui_state.params.get_bool("NavigationEnabled") and
+              ui_state.params.get_bool("NavGuidedDriving"))
     self._debug_mode_toggle = BigParamControl("ui debug mode", "ShowDebugInfo",
                                               toggle_callback=lambda checked: (gui_app.set_show_touches(checked), gui_app.set_show_fps(checked)),
                                               description="Show touch locations and the UI frame rate.")
@@ -139,8 +143,9 @@ class DeveloperLayoutMici(NavScroller):
       ("OpviewEnabled", self._opview_toggle),
     )
     onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle)
+    # navigation stays in the release bool loop; nav-guided uses lambdas above
     release_blocked_toggles = (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle,
-                               self._navigation_toggle, self._nav_guided_toggle, self._nav_guided_mode)
+                               self._navigation_toggle)
     engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle)
 
     # Hide non-release toggles on release builds
@@ -190,9 +195,11 @@ class DeveloperLayoutMici(NavScroller):
       self._lat_maneuver_toggle.set_enabled(False)
       self._alpha_long_toggle.set_visible(False)
 
-    # Refresh toggles from params to mirror external changes
+    # Refresh toggles from params to mirror external / sunnylink changes
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
+    # Multi-option trigger mode is not a bool — reload from params on show
+    self._nav_guided_mode._load_value()
 
   def _on_joystick_debug_mode(self, state: bool):
     ui_state.params.put_bool("JoystickDebugMode", state, block=True)

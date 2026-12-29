@@ -24,6 +24,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   fallback_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  FrozenDistanceTracker,
   NavGuidedTriggerMode,
   NavManeuverKind,
   NavManeuverSide,
@@ -37,10 +38,10 @@ LaneChangeDirection = log.LaneChangeDirection
 # Intersection turn: request turn desire inside this distance (m)
 TURN_DESIRE_MAX_M = 90.0
 TURN_DESIRE_MIN_M = 2.0
-TURN_DESIRE_MAX_SPEED = 25.0 * CV.MPH_TO_MS
+TURN_DESIRE_MAX_SPEED = 25.0 * CV.MPH_TO_MS  # hard ceiling; LaneTurnValue is the soft cap
 
-# Highway exit lane change window (m) and minimum speed
-EXIT_LC_MAX_M = 250.0
+# Highway exit lane change window (m) — opens earlier than heavy exit decel
+EXIT_LC_MAX_M = 400.0
 EXIT_LC_MIN_M = 40.0
 EXIT_LC_MIN_SPEED = 20.0 * CV.MPH_TO_MS
 
@@ -53,6 +54,10 @@ NAV_STALE_S = 3.0
 EXIT_BEARING_STARTED_FRAC = 0.55
 EXIT_BEARING_COMPLETE_FRAC = 0.92
 
+# Hold a brief steering-nudge confirmation long enough for DesireHelper's
+# preLaneChange to see torque_applied before nav_lc_active drops.
+CONFIRM_HOLD_S = 0.6
+
 
 class NavGuidedDesire:
   """Suggests turn / lane-change intents from a fresh navInstruction (+ optional geometry)."""
@@ -64,20 +69,31 @@ class NavGuidedDesire:
     self.trigger_mode = NavGuidedTriggerMode(
       self.params.get("NavGuidedTriggerMode", return_default=True) or NavGuidedTriggerMode.BLINKER_CONFIRM
     )
+    # Align with stock LaneTurnDesire speed cap (LaneTurnValue, mph → m/s)
+    self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True) or 20.0) * CV.MPH_TO_MS
 
     self.turn_direction = TurnDirection.none
     self.lane_change_direction = LaneChangeDirection.none
-    # Auto mode: ask DesireHelper to auto-start the LC (like ALC nudgeless)
+    # Auto mode only: ask DesireHelper to auto-start the LC (blinker-confirm uses ALC)
     self.auto_lane_change = False
     self.auto_turn = False
 
     # Geometry hints for DesireHelper turn latch / completion
     self.exit_bearing_delta_rad = 0.0
-    self.turn_complete = False  # heading has swept through the geometry turn
+    self.turn_complete = False
 
     self._suppressed = False  # latched cancel (opposite blinker / opposing steer)
     self._prev_left_blinker = False
     self._prev_right_blinker = False
+
+    # Per-maneuver latch: at most one nav exit LC per maneuver identity
+    self._maneuver_key = None
+    self._exit_lc_done = False
+    # Latch blinker/nudge confirmation so a brief steer press doesn't drop nav_lc
+    self._confirm_latched = False
+    self._confirm_hold_s = 0.0
+
+    self._frozen = FrozenDistanceTracker()
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -87,6 +103,10 @@ class NavGuidedDesire:
         self.trigger_mode = NavGuidedTriggerMode(int(raw if raw is not None else 0))
       except (TypeError, ValueError):
         self.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+      try:
+        self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True) or 20.0) * CV.MPH_TO_MS
+      except (TypeError, ValueError):
+        self.lane_turn_value = 20.0 * CV.MPH_TO_MS
 
   def _clear(self) -> None:
     self.turn_direction = TurnDirection.none
@@ -94,6 +114,23 @@ class NavGuidedDesire:
     self.auto_lane_change = False
     self.auto_turn = False
     self.turn_complete = False
+
+  def _reset_maneuver_state(self) -> None:
+    self._suppressed = False
+    self._exit_lc_done = False
+    self._confirm_latched = False
+    self._confirm_hold_s = 0.0
+    self._frozen.reset()
+
+  @property
+  def exit_lc_done(self) -> bool:
+    return self._exit_lc_done
+
+  def mark_exit_lc_done(self) -> None:
+    """DesireHelper calls this once a nav exit LC has started/finished."""
+    self._exit_lc_done = True
+    self._confirm_latched = False
+    self._confirm_hold_s = 0.0
 
   def _hard_cancel(self, CS, nav_side: NavManeuverSide) -> bool:
     """Opposite blinker or opposing steer — latches suppress until matching blinker rises."""
@@ -133,6 +170,11 @@ class NavGuidedDesire:
       return CS.steeringTorque < 0
     return False
 
+  def _turn_speed_ok(self, v_ego: float) -> bool:
+    # Soft cap from LaneTurnValue; hard ceiling from TURN_DESIRE_MAX_SPEED
+    cap = min(TURN_DESIRE_MAX_SPEED, max(self.lane_turn_value, 5.0 * CV.MPH_TO_MS))
+    return v_ego <= cap
+
   def update(self, CS, lateral_active: bool, nav_instruction, *,
              blindspot_left: bool = False, blindspot_right: bool = False,
              left_edge: bool = False, right_edge: bool = False,
@@ -150,16 +192,18 @@ class NavGuidedDesire:
     self._clear()
 
     if not self.enabled or not lateral_active:
-      self._suppressed = False
+      self._reset_maneuver_state()
       self.exit_bearing_delta_rad = 0.0
+      self._maneuver_key = None
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
 
     fresh = nav_fresh if nav_fresh is not None else True
     if nav_instruction is None or not fresh:
-      self._suppressed = False
+      self._reset_maneuver_state()
       self.exit_bearing_delta_rad = 0.0
+      self._maneuver_key = None
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
@@ -170,21 +214,37 @@ class NavGuidedDesire:
       nav_instruction.maneuverDistance,
     )
     if not maneuver.valid:
-      self._suppressed = False
+      self._reset_maneuver_state()
       self.exit_bearing_delta_rad = 0.0
+      self._maneuver_key = None
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
 
-    # Fresh matching blinker rising edge re-arms after a hard cancel (or brake-tap aftermath)
+    # Maneuver change → clear suppress / exit-LC latch / confirm hold
+    if self._maneuver_key != maneuver.key:
+      self._maneuver_key = maneuver.key
+      self._reset_maneuver_state()
+
+    # Frozen distance while moving → treat like stale nav
+    if self._frozen.update(maneuver.distance, CS.vEgo, DT_MDL):
+      self._prev_left_blinker = CS.leftBlinker
+      self._prev_right_blinker = CS.rightBlinker
+      return
+
+    # Fresh matching blinker rising edge re-arms after a hard cancel
     if self._matching_blinker_rising(CS, maneuver.side):
       self._suppressed = False
 
     if self._hard_cancel(CS, maneuver.side):
       self._suppressed = True
+      self._confirm_latched = False
+      self._confirm_hold_s = 0.0
 
-    # Brake blocks this frame only — tapping for a red light must not latch forever
-    blocked = self._suppressed or CS.brakePressed
+    # Brake cancels this frame's desire (incl. active Auto) but does NOT latch —
+    # a subsequent matching blinker rising edge / still-on blinker can re-arm.
+    brake_blocks = bool(CS.brakePressed)
+    blocked = self._suppressed or brake_blocks
 
     geom = geometry if (geometry is not None and geometry.valid) else fallback_geometry(maneuver.kind, maneuver.maneuver_modifier)
     self.exit_bearing_delta_rad = geom.exit_bearing_delta_rad
@@ -202,18 +262,28 @@ class NavGuidedDesire:
       return
 
     auto_mode = self.trigger_mode == NavGuidedTriggerMode.AUTO
-    confirmed = (
-      self._blinker_matches(CS, maneuver.side) or
-      self._steering_nudge_matches(CS, maneuver.side, lateral_active)
-    )
+    blinker_ok = self._blinker_matches(CS, maneuver.side)
+    nudge_ok = self._steering_nudge_matches(CS, maneuver.side, lateral_active)
+
+    # Latch confirmation so a brief nudge isn't lost before preLaneChange runs
+    if blinker_ok or nudge_ok:
+      self._confirm_latched = True
+      self._confirm_hold_s = CONFIRM_HOLD_S
+    elif self._confirm_latched:
+      self._confirm_hold_s = max(0.0, self._confirm_hold_s - DT_MDL)
+      if self._confirm_hold_s <= 0.0 and not blinker_ok:
+        self._confirm_latched = False
+
+    confirmed = blinker_ok or nudge_ok or self._confirm_latched
 
     # --- Intersection turns ---
     if maneuver.kind == NavManeuverKind.TURN:
       d_min, d_max = desire_distance_window(maneuver.kind, geom, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
       in_window = d_min <= maneuver.distance <= d_max
-      speed_ok = CS.vEgo <= TURN_DESIRE_MAX_SPEED
+      speed_ok = self._turn_speed_ok(CS.vEgo)
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
-      if in_window and speed_ok and not blindspot:
+      edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
+      if in_window and speed_ok and not blindspot and not edge:
         if auto_mode or confirmed:
           self.turn_direction = (
             TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
@@ -222,6 +292,12 @@ class NavGuidedDesire:
 
     # --- Highway exit / fork lane changes ---
     elif maneuver.kind == NavManeuverKind.EXIT:
+      if self._exit_lc_done:
+        # One nav exit LC per maneuver — never chain toward the shoulder
+        self._prev_left_blinker = CS.leftBlinker
+        self._prev_right_blinker = CS.rightBlinker
+        return
+
       in_window = EXIT_LC_MIN_M <= maneuver.distance <= EXIT_LC_MAX_M
       speed_ok = CS.vEgo >= EXIT_LC_MIN_SPEED
       blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
@@ -231,7 +307,8 @@ class NavGuidedDesire:
           self.lane_change_direction = (
             LaneChangeDirection.left if maneuver.side == NavManeuverSide.LEFT else LaneChangeDirection.right
           )
-          self.auto_lane_change = auto_mode or self._blinker_matches(CS, maneuver.side)
+          # Auto mode may bypass ALC nudge/delay; blinker-confirm must use ALC
+          self.auto_lane_change = auto_mode
 
     self._prev_left_blinker = CS.leftBlinker
     self._prev_right_blinker = CS.rightBlinker

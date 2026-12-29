@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  FrozenDistanceTracker,
   NavGuidedTriggerMode,
   NavManeuverKind,
   NavManeuverSide,
@@ -16,10 +17,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   fallback_geometry,
   target_speed_from_geometry,
 )
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
+  NavGuidedSlowdown,
+  slowdown_start_distance,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
 
 __all__ = [
+  "FrozenDistanceTracker",
   "NavGuidedDesire",
   "NavGuidedSlowdown",
   "NavGuidedTriggerMode",
@@ -29,5 +34,6 @@ __all__ = [
   "analyze_route_geometry",
   "fallback_geometry",
   "parse_nav_maneuver",
+  "slowdown_start_distance",
   "target_speed_from_geometry",
 ]

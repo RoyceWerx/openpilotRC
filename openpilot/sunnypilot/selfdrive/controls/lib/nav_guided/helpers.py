@@ -52,6 +52,11 @@ _EXIT_TYPES = frozenset({
 _LEFT_MODIFIERS = frozenset({"left", "slight left", "sharp left", "uturn"})
 _RIGHT_MODIFIERS = frozenset({"right", "slight right", "sharp right"})
 
+# Frozen maneuverDistance while moving → treat as stale (GPS / rivian_bridge freeze)
+FROZEN_DIST_EPS_M = 0.75
+FROZEN_DIST_MIN_SPEED = 2.0  # m/s
+FROZEN_DIST_MAX_S = 2.0
+
 
 @dataclass(frozen=True)
 class NavManeuver:
@@ -64,6 +69,11 @@ class NavManeuver:
   @property
   def valid(self) -> bool:
     return self.kind != NavManeuverKind.NONE and self.side != NavManeuverSide.NONE and self.distance >= 0.
+
+  @property
+  def key(self) -> tuple:
+    """Stable identity for maneuver-change resets (suppress / exit-LC latch)."""
+    return (self.kind, self.side, self.maneuver_type, self.maneuver_modifier)
 
 
 def _side_from_modifier(modifier: str) -> NavManeuverSide:
@@ -81,6 +91,8 @@ def parse_nav_maneuver(maneuver_type: str | None,
   """Classify a navInstruction into turn / exit / none.
 
   Fail-safe: missing type, unknown type, straight-only, or bad distance → NONE.
+  Note: type == "notification" is NEVER treated as an exit — those are routine
+  "keep left/right" highway prompts, not off-ramps.
   """
   mtype = (maneuver_type or "").strip().lower()
   modifier = (maneuver_modifier or "").strip().lower()
@@ -97,14 +109,9 @@ def parse_nav_maneuver(maneuver_type: str | None,
     return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier)
 
   if mtype in _TURN_TYPES:
-    # uturn is a turn; slight left/right on a plain "turn" is still a turn desire
     return NavManeuver(NavManeuverKind.TURN, side, distance, mtype, modifier)
 
   if mtype in _EXIT_TYPES:
-    return NavManeuver(NavManeuverKind.EXIT, side, distance, mtype, modifier)
-
-  # "notification" with a side often precedes an exit lane decision
-  if mtype == "notification" and modifier in ("left", "right", "slight left", "slight right"):
     return NavManeuver(NavManeuverKind.EXIT, side, distance, mtype, modifier)
 
   return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier)
@@ -126,6 +133,42 @@ def nav_instruction_fresh(sm, service: str = "navInstruction", max_age: float = 
       return False
     return ((now if now is not None else time.monotonic()) - recv) <= max_age
   except Exception:
+    return False
+
+
+class FrozenDistanceTracker:
+  """Detects a frozen maneuverDistance while the vehicle is moving.
+
+  navd / rivian_bridge can keep republishing the same distance under a GPS
+  freeze; recv_time stays fresh so the age check alone is not enough.
+  """
+
+  def __init__(self):
+    self._last_distance: float | None = None
+    self._frozen_s: float = 0.0
+
+  def reset(self) -> None:
+    self._last_distance = None
+    self._frozen_s = 0.0
+
+  def update(self, distance: float, v_ego: float, dt: float) -> bool:
+    """Return True when distance looks frozen while moving (caller should treat as stale)."""
+    if distance is None or not (distance == distance) or distance < 0.0:
+      self.reset()
+      return False
+
+    if self._last_distance is not None and abs(distance - self._last_distance) < FROZEN_DIST_EPS_M:
+      if v_ego >= FROZEN_DIST_MIN_SPEED:
+        self._frozen_s += max(dt, 0.0)
+        if self._frozen_s >= FROZEN_DIST_MAX_S:
+          return True
+      else:
+        # Stopped at a light — distance not advancing is expected
+        self._frozen_s = 0.0
+    else:
+      self._frozen_s = 0.0
+
+    self._last_distance = float(distance)
     return False
 
 
