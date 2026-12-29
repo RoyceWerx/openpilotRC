@@ -1,4 +1,5 @@
 import math
+import time
 
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
@@ -37,6 +38,66 @@ TURN_HEADING_WHEELBASE = 3.45                   # m
 # the truck toward the next side street. Lane changes are unaffected.
 TURN_COOLDOWN = 5.                              # s
 
+# Live IMU yaw (deviceMotion / livePose): keep EXIT_BEARING_* accurate on tight
+# low-speed turns and wet pavement where tire slip skews kinematic steer integration.
+# Fall back to kinematic whenever pose is missing, stale, or invalid.
+LIVE_POSE_STALE_S = 0.5
+LIVE_POSE_YAW_MAX = 2.5  # rad/s sanity clamp (~143 deg/s)
+
+
+def live_pose_yaw_rate(live_pose, *, now: float | None = None,
+                       recv_time: float | None = None,
+                       max_age: float = LIVE_POSE_STALE_S) -> float | None:
+  """Extract device-frame yaw rate (rad/s, + = left) from livePose/deviceMotion.
+
+  Accepts DeviceMotion (angularVelocityDevice.z + .valid) or LiveLocationKalman
+  (angularVelocityDevice.value[2] + .valid). Returns None when missing/stale/invalid.
+  """
+  if live_pose is None:
+    return None
+  try:
+    inputs_ok = bool(getattr(live_pose, "inputsOK", True))
+    posenet_ok = bool(getattr(live_pose, "posenetOK", True))
+    sensors_ok = bool(getattr(live_pose, "sensorsOK", True))
+    if not (inputs_ok and posenet_ok and sensors_ok):
+      return None
+  except Exception:
+    return None
+
+  if recv_time is not None:
+    age = (now if now is not None else time.monotonic()) - float(recv_time)
+    if age < 0.0 or age > max_age:
+      return None
+
+  try:
+    ang = live_pose.angularVelocityDevice
+  except Exception:
+    return None
+
+  try:
+    if hasattr(ang, "z"):
+      if not bool(getattr(ang, "valid", False)):
+        return None
+      yaw = float(ang.z)
+    else:
+      if not bool(getattr(ang, "valid", False)):
+        return None
+      value = list(getattr(ang, "value", []) or [])
+      if len(value) < 3:
+        return None
+      yaw = float(value[2])
+  except Exception:
+    return None
+
+  if not math.isfinite(yaw) or abs(yaw) > LIVE_POSE_YAW_MAX:
+    return None
+  return yaw
+
+
+def kinematic_yaw_rate(v_ego: float, steering_angle_deg: float) -> float:
+  """Bicycle-model yaw rate (rad/s, + = left) for R1S 3.45 m wheelbase."""
+  return v_ego * math.tan(math.radians(steering_angle_deg) / TURN_HEADING_STEER_RATIO) / TURN_HEADING_WHEELBASE
+
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
   TurnDirection.turnLeft: log.Desire.turnLeft,
@@ -70,7 +131,8 @@ class DesireHelper:
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              nav_instruction=None, nav_fresh: bool = False, nav_recv_time: float | None = None,
-             nav_geometry=None):
+             nav_geometry=None, live_pose=None, live_pose_recv_time: float | None = None,
+             live_pose_now: float | None = None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -200,7 +262,14 @@ class DesireHelper:
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1
       turn_sign = 1. if self.lane_turn_direction == TurnDirection.turnLeft else -1.  # steering angle + = left
-      yaw_rate = v_ego * math.tan(math.radians(carstate.steeringAngleDeg) / TURN_HEADING_STEER_RATIO) / TURN_HEADING_WHEELBASE
+      # Prefer live IMU yaw when valid/fresh; fall back to kinematic steer integration
+      imu_yaw = live_pose_yaw_rate(
+        live_pose, now=live_pose_now, recv_time=live_pose_recv_time,
+      )
+      if imu_yaw is not None:
+        yaw_rate = imu_yaw
+      else:
+        yaw_rate = kinematic_yaw_rate(v_ego, carstate.steeringAngleDeg)
       self.turn_heading += turn_sign * yaw_rate * DT_MDL
       if self.turn_heading > TURN_STARTED_HEADING or abs(carstate.steeringAngleDeg) > TURN_STARTED_ANGLE:
         self.turn_started = True

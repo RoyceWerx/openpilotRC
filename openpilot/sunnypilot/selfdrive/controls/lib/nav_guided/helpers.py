@@ -266,6 +266,42 @@ def nav_guided_slowdown_cue(maneuver_type: str | None, target_speed_ms: float, *
   return f"Slowing for {kind}"
 
 
+# Cereal / RiView blockReason values (append-only contract with LongitudinalPlanSP.NavGuided)
+BLOCK_REASON_NONE = "none"
+BLOCK_REASON_BLINDSPOT = "blindspot"
+BLOCK_REASON_ROAD_EDGE = "road_edge"
+BLOCK_REASON_SPEED_HIGH = "speed_high"
+BLOCK_REASON_DRIVER_OVERRIDE = "driver_override"
+BLOCK_REASON_STALE_NAV = "stale_nav"
+
+BLOCK_REASON_VALUES = frozenset({
+  BLOCK_REASON_NONE,
+  BLOCK_REASON_BLINDSPOT,
+  BLOCK_REASON_ROAD_EDGE,
+  BLOCK_REASON_SPEED_HIGH,
+  BLOCK_REASON_DRIVER_OVERRIDE,
+  BLOCK_REASON_STALE_NAV,
+})
+
+
+def nav_guided_block_cue(block_reason: str | None, *, lane_prep_active: bool = False) -> str:
+  """Concise Level-2 HUD cue when holding for BSM / prep / override."""
+  reason = (block_reason or BLOCK_REASON_NONE).strip().lower()
+  if reason == BLOCK_REASON_BLINDSPOT:
+    return "Waiting: BSM"
+  if reason == BLOCK_REASON_ROAD_EDGE:
+    return "Waiting: road edge"
+  if reason == BLOCK_REASON_SPEED_HIGH:
+    return "Waiting: speed"
+  if reason == BLOCK_REASON_DRIVER_OVERRIDE:
+    return "Waiting: override"
+  if reason == BLOCK_REASON_STALE_NAV:
+    return "Waiting: nav"
+  if lane_prep_active:
+    return "Prep exit lane"
+  return ""
+
+
 def nav_guided_pre_action_cue(maneuver_direction: int, pre_action_s: float, *,
                               maneuver_kind: int = 1) -> str:
   """Directional Auto pre-action cue (e.g. '→ turn right in 1.7s')."""
