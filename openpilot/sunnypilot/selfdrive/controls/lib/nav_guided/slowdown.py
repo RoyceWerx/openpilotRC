@@ -46,6 +46,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   target_speed_from_geometry,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
+  ARTERIAL_LANE_PREP_MAX_M,
+  ARTERIAL_LANE_PREP_MIN_M,
   EXIT_LC_MAX_M,
   EXIT_LC_MIN_M,
   ROUNDABOUT_DESIRE_MAX_M,
@@ -453,6 +455,8 @@ class NavGuidedSlowdown:
     d_max_exit = EXIT_LC_MAX_M
     if maneuver.kind == NavManeuverKind.TURN:
       in_window = self._window_with_hysteresis(distance, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
+      # Arterial turn-pocket prep: lanes must confirm the side (fail-safe when empty)
+      lane_ok = lane_guidance_supports(maneuver.side, lanes)
     elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
       in_window = self._window_with_hysteresis(distance, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M)
     elif maneuver.kind == NavManeuverKind.EXIT:
@@ -463,9 +467,17 @@ class NavGuidedSlowdown:
       in_window = False
       self._in_desire_window = False
 
-    # Highway-exit / multi-lane prep window (lanes guidance optional bonus via d_max)
+    # Highway-exit prep (lanes optional bonus via d_max) OR arterial multi-lane
+    # turn-pocket prep 250–400 m ahead when lanes confirm the turn side.
+    # Uses a plain range (not _window_with_hysteresis) so it cannot clobber the
+    # closer turn desire-window latch shared via _in_desire_window.
+    arterial_prep = bool(
+      maneuver.kind == NavManeuverKind.TURN
+      and lane_ok
+      and ARTERIAL_LANE_PREP_MIN_M <= distance <= ARTERIAL_LANE_PREP_MAX_M
+    )
     self.lane_prep_active = bool(
-      maneuver.kind == NavManeuverKind.EXIT and in_window
+      (maneuver.kind == NavManeuverKind.EXIT and in_window) or arterial_prep
     )
 
     blinker_match = (

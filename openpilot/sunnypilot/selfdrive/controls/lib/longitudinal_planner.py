@@ -8,11 +8,14 @@ See the LICENSE.md file in the root directory for more details.
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
+from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.follow_buffer import FollowBuffer
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
+from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import CREEP_ACCEL_MAX, ArmedLaunch
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_follow import SpeedLimitFollow
@@ -40,6 +43,7 @@ class LongitudinalPlannerSP:
     self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
     self.nav_guided = NavGuidedSlowdown()
+    self.armed_launch = ArmedLaunch()
     self.resolver = SpeedLimitResolver()
     self.sla = SpeedLimitAssist(CP, CP_SP)
     self.slf = SpeedLimitFollow() if CP.brand == "rivian" and CP.openpilotLongitudinalControl else None
@@ -52,6 +56,8 @@ class LongitudinalPlannerSP:
     self.output_a_target = 0.
     self.stop_hold = StopHold()
     self.follow_buffer = FollowBuffer()
+    self._armed_launch_hold = False
+    self._params = Params()
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -60,7 +66,22 @@ class LongitudinalPlannerSP:
 
   @output_should_stop.setter
   def output_should_stop(self, should_stop: bool) -> None:
+    # Armed launch hold forces stop until explicit driver go-ahead
+    if self._armed_launch_hold:
+      should_stop = True
     self.stop_hold.update(should_stop)
+
+  def apply_armed_launch(self, a_target: float, should_stop: bool) -> tuple[float, bool]:
+    """Apply Level-2 armed-launch hold / capped creep to planner outputs."""
+    if self.armed_launch.hold_stop:
+      return float(min(a_target, 0.0)), True
+    if self.armed_launch.launching:
+      creep = float(min(CREEP_ACCEL_MAX, self.armed_launch.creep_accel))
+      # Never exceed creep cap while launching; never suppress stronger braking
+      if a_target < 0.0:
+        return float(a_target), False
+      return float(min(max(a_target, creep), CREEP_ACCEL_MAX)), False
+    return float(a_target), bool(should_stop)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -75,6 +96,25 @@ class LongitudinalPlannerSP:
 
     # Nav-guided pre-turn / pre-exit slowdown (blends with SCC via lowest v_target)
     self.nav_guided.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
+
+    # Armed standstill launch (Drive + 0 mph + active route → wait for stalk/gas go-ahead)
+    try:
+      nav_seen = bool(sm.seen.get("navInstruction", False)) and bool(sm.valid.get("navInstruction", False))
+    except Exception:
+      nav_seen = False
+    nav_stale = str(getattr(self.nav_guided, "block_reason", "") or "") == "stale_nav"
+    has_dest = self._params.get("NavDestination") is not None
+    nav_route_active = bool(has_dest or nav_seen)
+    lead = None
+    try:
+      lead = sm['radarState'].leadOne
+    except Exception:
+      lead = None
+    self.armed_launch.update(
+      CS, dt=DT_MDL, long_enabled=long_enabled, long_override=long_override,
+      nav_route_active=nav_route_active and not nav_stale, nav_stale=nav_stale, lead=lead,
+    )
+    self._armed_launch_hold = bool(self.armed_launch.hold_stop)
 
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
@@ -169,6 +209,8 @@ class LongitudinalPlannerSP:
     navGuided.routeSource = str(getattr(self.nav_guided, "route_source", "") or "")
     navGuided.blockReason = str(getattr(self.nav_guided, "block_reason", "none") or "none")
     navGuided.lanePrepActive = bool(getattr(self.nav_guided, "lane_prep_active", False))
+    navGuided.launchArmed = bool(getattr(self.armed_launch, "armed", False))
+    navGuided.launchActive = bool(getattr(self.armed_launch, "launching", False))
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit

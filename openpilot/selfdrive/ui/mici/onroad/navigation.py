@@ -85,10 +85,17 @@ class NavigationPanel(Widget):
     ng = sm['longitudinalPlanSP'].navGuided
     if not ng.enabled:
       return ''
+    # Armed standstill launch: waiting for stalk Resume / brief gas tap
+    if bool(getattr(ng, 'launchArmed', False)):
+      return 'Armed · Resume to go'
+    if bool(getattr(ng, 'launchActive', False)):
+      return 'Launching'
     # Holding cues: BSM / road-edge / prep window (never bypass Level-2 checks)
     block = str(getattr(ng, 'blockReason', 'none') or 'none')
     lane_prep = bool(getattr(ng, 'lanePrepActive', False))
-    hold_cue = nav_guided_block_cue(block, lane_prep_active=lane_prep)
+    hold_cue = nav_guided_block_cue(
+      block, lane_prep_active=lane_prep, maneuver_kind=int(getattr(ng, 'maneuverKind', 0) or 0),
+    )
     if hold_cue and block != 'none':
       return hold_cue
     if ng.awaitingConfirm:
