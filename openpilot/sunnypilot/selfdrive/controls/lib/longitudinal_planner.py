@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.follow_buffer import FollowBuffer
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.scc_vision_exit import SccVisionExitRelease
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_follow import SpeedLimitFollow
@@ -52,6 +53,8 @@ class LongitudinalPlannerSP:
     self.output_a_target = 0.
     self.stop_hold = StopHold()
     self.follow_buffer = FollowBuffer()
+    # Soft-release when SCC-Vision hands longitudinalPlan back to cruise/MPC
+    self.scc_vision_exit = SccVisionExitRelease()
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -70,8 +73,26 @@ class LongitudinalPlannerSP:
     long_enabled = sm['carControl'].enabled
     long_override = sm['carControl'].cruiseControl.override
 
+    # Capture vision outputs before update so active→inactive can arm soft-release
+    prev_vision_v = self.scc.vision.output_v_target
+    prev_vision_a = self.scc.vision.output_a_target
+    prev_vision_active = self.scc.vision.is_active
+
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
+
+    # Arm planner-level SCC-Vision exit soft-release (v ramp + aTarget slew)
+    exited = prev_vision_active and not self.scc.vision.is_active
+    self.scc_vision_exit.observe_vision(
+      vision_active=self.scc.vision.is_active,
+      vision_v_target=prev_vision_v if exited else self.scc.vision.output_v_target,
+      vision_a_target=prev_vision_a if exited else self.scc.vision.output_a_target,
+      v_ego=v_ego,
+      v_cruise=v_cruise,
+      long_enabled=long_enabled,
+      long_override=long_override,
+      arm_release=exited,
+    )
 
     # Nav-guided pre-turn / pre-exit slowdown (blends with SCC via lowest v_target)
     self.nav_guided.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
@@ -89,9 +110,15 @@ class LongitudinalPlannerSP:
       self.slf.update(self.sla.assist_selected, long_enabled, v_cruise,
                       self.resolver.speed_limit_final_last if has_speed_limit else 0., self.resolver.is_metric, self.events_sp)
 
+    vision_v, vision_a = self.scc.vision.output_v_target, self.scc.vision.output_a_target
+    # While soft-releasing after SCC-Vision exit, keep a constrained v/a in the min-blend
+    # so cruise/MPC does not suddenly see full v_cruise (the Dec 29 upward aTarget snap).
+    if (release := self.scc_vision_exit.inject_release_target(v_cruise, v_ego)) is not None:
+      vision_v, vision_a = release
+
     targets = {
       LongitudinalPlanSource.cruise: (v_cruise, a_ego),
-      LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
+      LongitudinalPlanSource.sccVision: (vision_v, vision_a),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
       LongitudinalPlanSource.navGuided: (self.nav_guided.output_v_target, self.nav_guided.output_a_target),
@@ -100,6 +127,10 @@ class LongitudinalPlannerSP:
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
+
+  def apply_scc_vision_exit_slew(self, a_target: float, *, long_override: bool = False) -> float:
+    """Upward-only slew of final longitudinalPlan.aTarget during SCC-Vision exit handoff."""
+    return self.scc_vision_exit.slew_plan_a_target(a_target, long_override=long_override)
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset

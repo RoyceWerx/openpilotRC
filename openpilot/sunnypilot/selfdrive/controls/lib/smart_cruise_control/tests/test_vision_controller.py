@@ -213,13 +213,11 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
   # TODO-SP: mock modelV2 data to test other states
 
   def test_exit_release_slew_limits_upward_jerk(self):
-    """Abrupt curve-exit release is jerk-limited (peak |Δa|/dt <= EXIT_RELEASE_JERK_MAX)."""
+    """Leaving-state regain is jerk-limited (peak |Δa|/dt <= EXIT_RELEASE_JERK_MAX)."""
     scc = self.scc_v
     scc.state = VisionState.leaving
     scc.is_active = True
-    scc._was_active = True
     scc._prev_a_cmd = -0.4  # mid-turn braking
-    scc._soft_releasing = False
 
     # Raw leaving target jumps to +0.5 (would be ~18 m/s³ unslewed at DT_MDL)
     a_slewed = scc._apply_exit_release_slew(0.5)
@@ -241,16 +239,12 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
     assert abs(scc._prev_a_cmd - 0.5) < 1e-6
 
   def test_exit_release_braking_bypasses_slew(self):
-    """Sudden braking / lead-car decel during an exit ramp passes through with zero delay."""
+    """Sudden braking / lead-car decel during leaving passes through with zero delay."""
     scc = self.scc_v
     scc.state = VisionState.leaving
     scc.is_active = True
-    scc._was_active = True
     scc._prev_a_cmd = 0.3
-    scc._soft_releasing = True
 
-    # Harder braking request must not be delayed
     a_brake = scc._apply_exit_release_slew(-1.5)
     assert a_brake == -1.5
-    assert scc._soft_releasing is False
 

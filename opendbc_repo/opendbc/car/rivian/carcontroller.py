@@ -26,6 +26,7 @@ class CarController(CarControllerBase, MadsCarController):
     self.cancel_frames = 0
     self.long_cmd_counter = 0
     self.accel_cmd_last = 0.0
+    self._zc_slewing = False  # multi-frame regen→accel zero-crossing latch
     # set by card: False while selfdrived has a NO_ENTRY event (openpilot would refuse to engage)
     self.openpilot_engageable = True
     # why an ACC press did nothing, for card to show: 'blocked' (hidden from the ACM), 'notReady' or 'lowSpeed' (ACM declined)
@@ -89,16 +90,18 @@ class CarController(CarControllerBase, MadsCarController):
         # Standstill / stopping hold and inactive long: keep base request, but never add VDM FF
         standstill_hold = bool(CS.out.standstill or CS.out.cruiseState.standstill or
                                actuators.longControlState == LongCtrlState.stopping)
-        accel = apply_rivian_vdm_accel(
+        accel, self._zc_slewing = apply_rivian_vdm_accel(
           accel_cmd,
           long_active=bool(CC.longActive),
           standstill_hold=standstill_hold,
           gas_pressed=bool(CS.out.gasPressed),
           brake_pressed=bool(CS.out.brakePressed),
           prev_accel_out=self.accel_cmd_last,
+          zc_slewing=self._zc_slewing,
         )
       else:
         accel = 0.0
+        self._zc_slewing = False
       self.accel_cmd_last = accel
       self.long_cmd_counter += 1
       can_sends.append(create_longitudinal(self.packer, self.long_cmd_counter, accel, long_enabled))

@@ -46,96 +46,134 @@ class TestRivianVdmFeedforward(unittest.TestCase):
     assert np.all(np.diff(outs) >= 0.0), "output must be non-decreasing"
 
   def test_ff_disabled_when_not_long_active(self):
-    out = apply_rivian_vdm_accel(
+    out, zc = apply_rivian_vdm_accel(
       0.15, long_active=False, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=0.0,
     )
     assert out == 0.15  # base cmd only, no FF
+    assert zc is False
 
   def test_ff_disabled_on_standstill_hold(self):
-    out = apply_rivian_vdm_accel(
+    out, zc = apply_rivian_vdm_accel(
       -0.2, long_active=True, standstill_hold=True,
       gas_pressed=False, brake_pressed=False, prev_accel_out=-0.2,
     )
     assert out == -0.2
+    assert zc is False
 
   def test_ff_disabled_on_pedal_override(self):
     for gas, brake in ((True, False), (False, True), (True, True)):
-      out = apply_rivian_vdm_accel(
+      out, zc = apply_rivian_vdm_accel(
         0.15, long_active=True, standstill_hold=False,
         gas_pressed=gas, brake_pressed=brake, prev_accel_out=0.0,
       )
       assert out == 0.15
+      assert zc is False
 
   def test_accel_min_max_hard_clamp_preserved(self):
-    # Even with FF, never exceed hard clamps
-    out_hi = apply_rivian_vdm_accel(
+    out_hi, _ = apply_rivian_vdm_accel(
       CarControllerParams.ACCEL_MAX, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=0.0,
     )
     assert out_hi == CarControllerParams.ACCEL_MAX
 
-    out_lo = apply_rivian_vdm_accel(
+    out_lo, _ = apply_rivian_vdm_accel(
       CarControllerParams.ACCEL_MIN, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=0.0,
     )
     assert out_lo == CarControllerParams.ACCEL_MIN
 
-    # Hard brake request with FF path still lands at ACCEL_MIN
-    out_hard = apply_rivian_vdm_accel(
+    out_hard, _ = apply_rivian_vdm_accel(
       -3.5, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=-1.0,
     )
     assert out_hard == CarControllerParams.ACCEL_MIN
 
   def test_hard_brake_not_weakened_vs_cmd(self):
-    # FF is 0 at <= -2.0, so cmd_out == cmd_in (still clipped)
     for cmd in (-2.0, -2.5, -3.0, -3.5):
-      out = apply_rivian_vdm_accel(
+      out, _ = apply_rivian_vdm_accel(
         cmd, long_active=True, standstill_hold=False,
         gas_pressed=False, brake_pressed=False, prev_accel_out=0.0,
       )
       assert out == cmd
 
   def test_active_cruise_applies_positive_ff(self):
-    out = apply_rivian_vdm_accel(
+    out, zc = apply_rivian_vdm_accel(
       0.15, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=0.15,
     )
     expected = 0.15 + rivian_vdm_feedforward_offset(0.15)
     assert abs(out - expected) < 1e-9
+    assert zc is False
 
-  def test_zero_cross_upward_rate_limit(self):
-    # Crossing from regen into accel is rate-limited upward-only
+  def test_zero_cross_multi_frame_relative_ramp(self):
+    """-0.1922 → +0.05 must ramp from prev at <= RATE*dt/tick — no 45 m/s³ jump, no 1-frame snap."""
+    dt = CarControllerParams.VDM_CTRL_DT
+    rate = CarControllerParams.VDM_ZERO_CROSS_UP_JERK
+    step = rate * dt
+    prev = -0.1922
+    desired_cmd = 0.05
+    target = desired_cmd + rivian_vdm_feedforward_offset(desired_cmd)
+    zc = False
+    outs = []
+    for _ in range(40):
+      out, zc = apply_rivian_vdm_accel(
+        desired_cmd, long_active=True, standstill_hold=False,
+        gas_pressed=False, brake_pressed=False, prev_accel_out=prev, zc_slewing=zc, dt=dt,
+      )
+      # Relative step from prev — never a fixed +0.015 from zero
+      assert out <= prev + step + 1e-9, f"jump {out - prev} > {step}"
+      assert (out - prev) / dt <= rate + 1e-6
+      outs.append(out)
+      prev = out
+      if abs(out - target) < 1e-6 or not zc:
+        break
+
+    # First frame must start from -0.1922, not jump to +0.015
+    assert abs(outs[0] - (-0.1922 + step)) < 1e-9
+    assert outs[0] < 0.0  # still negative after first tick from -0.1922
+    assert len(outs) > 2  # multi-frame, not 1-frame snap
+    assert abs(outs[-1] - target) < 1e-6 or outs[-1] >= CarControllerParams.VDM_ZERO_CROSS_CLEAR_ACCEL - 1e-6
+
+  def test_zero_cross_braking_clears_latch_immediately(self):
+    """Any downward braking mid-slew clears latch and passes through with zero delay."""
     dt = CarControllerParams.VDM_CTRL_DT
     prev = -0.4
-    desired_cmd = 0.2
-    out = apply_rivian_vdm_accel(
-      desired_cmd, long_active=True, standstill_hold=False,
-      gas_pressed=False, brake_pressed=False, prev_accel_out=prev, dt=dt,
+    out, zc = apply_rivian_vdm_accel(
+      0.2, long_active=True, standstill_hold=False,
+      gas_pressed=False, brake_pressed=False, prev_accel_out=prev, zc_slewing=False, dt=dt,
     )
-    max_first_pos = CarControllerParams.VDM_ZERO_CROSS_UP_JERK * dt
-    assert 0.0 <= out <= max_first_pos + 1e-9
-    assert out < desired_cmd + rivian_vdm_feedforward_offset(desired_cmd)
+    assert zc is True
+    assert out == prev + CarControllerParams.VDM_ZERO_CROSS_UP_JERK * dt
+
+    # Mid-slew hard brake
+    brake_cmd = -2.5
+    out2, zc2 = apply_rivian_vdm_accel(
+      brake_cmd, long_active=True, standstill_hold=False,
+      gas_pressed=False, brake_pressed=False, prev_accel_out=out, zc_slewing=zc, dt=dt,
+    )
+    assert zc2 is False
+    assert out2 == brake_cmd  # FF is 0 at hard brake; zero delay
 
   def test_decel_never_rate_limited(self):
-    # Sudden harder braking from cruise or light regen must pass through immediately
     prev = 0.2
     cmd = -2.5
-    out = apply_rivian_vdm_accel(
+    out, zc = apply_rivian_vdm_accel(
       cmd, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=prev,
     )
     assert out == cmd
+    assert zc is False
 
     prev = -0.3
     cmd = -1.8
-    out = apply_rivian_vdm_accel(
+    out, zc = apply_rivian_vdm_accel(
       cmd, long_active=True, standstill_hold=False,
       gas_pressed=False, brake_pressed=False, prev_accel_out=prev,
     )
     expected = cmd + rivian_vdm_feedforward_offset(cmd)
     assert abs(out - expected) < 1e-9
+    assert zc is False
 
 
 if __name__ == "__main__":

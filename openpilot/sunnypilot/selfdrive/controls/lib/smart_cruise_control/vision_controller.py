@@ -43,11 +43,10 @@ _TURNING_ACC_BP = [1.5, 2.3, 3.]  # absolute value of current lat acc
 
 _LEAVING_ACC = 0.5  # Conformable acceleration to regain speed while leaving a turn.
 
-# Upward-only aTarget release slew when exiting SCC-Vision curve slowdown.
-# Telemetry (n=116 exits): unslewed p95 jerk 7.10 m/s³ vs navGuided 3.73 m/s³.
-# Cap positive ΔaTarget/dt near navGuided's smooth release feel. NEVER delays braking.
-EXIT_RELEASE_JERK_MAX = 2.0  # m/s^3, upward-only during exit release
-EXIT_SOFT_RELEASE_S = 2.0  # keep a soft-release v/a handoff briefly after leaving active
+# Upward-only aTarget slew while in LEAVING (turning→leaving jump). Active→inactive
+# cruise/MPC handoff soft-release lives in LongitudinalPlannerSP / scc_vision_exit.py
+# — Dec 29 replay showed in-controller soft-release cleared on downward a_ego steps.
+EXIT_RELEASE_JERK_MAX = 2.0  # m/s^3, upward-only during leaving
 
 
 class SmartCruiseControlVision:
@@ -72,9 +71,6 @@ class SmartCruiseControlVision:
     self.current_lat_acc = 0.
     self.max_pred_lat_acc = 0.
     self._prev_a_cmd = 0.0
-    self._was_active = False
-    self._soft_releasing = False
-    self._soft_release_elapsed_s = 0.0
 
   def get_a_target_from_control(self) -> float:
     return self.a_target
@@ -83,38 +79,20 @@ class SmartCruiseControlVision:
     if self.is_active:
       return max(self.v_target, MIN_V) + self.a_target * _NO_OVERSHOOT_TIME_HORIZON
 
-    # Soft-release after exit: keep a finite v_target so the planner handoff slews
-    # aTarget upward instead of snapping when source flips to cruise.
-    if self._soft_releasing:
-      v_proj = max(self.v_ego + self.a_target * _NO_OVERSHOOT_TIME_HORIZON, self.v_ego, MIN_V)
-      if self.v_cruise_setpoint > 0:
-        v_proj = min(v_proj, max(self.v_cruise_setpoint, MIN_V))
-      return float(v_proj)
-
     return V_CRUISE_UNSET
 
   def _apply_exit_release_slew(self, a_raw: float) -> float:
-    """Upward-only jerk limit while exiting SCC-Vision slowdown.
+    """Upward-only jerk limit while in LEAVING (smooth turning→leaving regain).
 
-    CRITICAL: any downward / braking command (a_raw < a_prev) passes through immediately
-    with zero delay and cancels soft release. Lead-car / override decel is never delayed.
+    CRITICAL: any downward / braking command (a_raw < a_prev) passes through immediately.
+    Active→inactive handoff is handled by LongitudinalPlannerSP.scc_vision_exit.
     """
     a_prev = self._prev_a_cmd
 
     if a_raw < a_prev - 1e-9:
-      # Downward / braking: never delay
-      self._soft_releasing = False
-      self._soft_release_elapsed_s = 0.0
       return a_raw
 
-    # Only while leaving a curve or soft-releasing after exit — not during entering/turning.
-    releasing = (
-      self.state == VisionState.leaving
-      or self._soft_releasing
-      or (self._was_active and not self.is_active)
-    )
-
-    if not releasing:
+    if self.state != VisionState.leaving:
       return a_raw
 
     max_a = a_prev + EXIT_RELEASE_JERK_MAX * DT_MDL
@@ -239,26 +217,8 @@ class SmartCruiseControlVision:
     self._update_params()
     self._update_calculations(sm)
 
-    was_active = self.is_active
-    self._was_active = was_active
     self.is_enabled, self.is_active = self._update_state_machine()
-
-    # Arm soft-release when leaving an active curve slowdown (upward handoff only)
-    if was_active and not self.is_active and not long_override:
-      self._soft_releasing = True
-      self._soft_release_elapsed_s = 0.0
-    if long_override or not long_enabled:
-      self._soft_releasing = False
-      self._soft_release_elapsed_s = 0.0
-
     a_raw = self._update_solution()
-    # During soft release after exit, ease a_target toward a_ego (cruise handoff)
-    if self._soft_releasing and not self.is_active:
-      a_raw = a_ego
-      self._soft_release_elapsed_s += DT_MDL
-      if self._soft_release_elapsed_s >= EXIT_SOFT_RELEASE_S:
-        self._soft_releasing = False
-
     self.a_target = self._apply_exit_release_slew(a_raw)
     self._prev_a_cmd = self.a_target
 
