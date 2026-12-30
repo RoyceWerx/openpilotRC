@@ -26,7 +26,10 @@ from openpilot.selfdrive.controls.lib.desire_helper import (
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.common.realtime import DT_MDL
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import DeadReckonedDistance
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import (
+  DeadReckonedDistance,
+  REANCHOR_REROUTE_JUMP_M,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   BLOCK_REASON_BLINDSPOT,
   BLOCK_REASON_DRIVER_OVERRIDE,
@@ -135,10 +138,11 @@ class DummyCarState:
 
 class DummyNav:
   def __init__(self, maneuverType="", maneuverModifier="", maneuverDistance=0.,
-               allManeuvers=None, lanes=None):
+               allManeuvers=None, lanes=None, maneuverPrimaryText=""):
     self.maneuverType = maneuverType
     self.maneuverModifier = maneuverModifier
     self.maneuverDistance = maneuverDistance
+    self.maneuverPrimaryText = maneuverPrimaryText
     self.allManeuvers = allManeuvers or []
     self.lanes = lanes or []
 
@@ -250,6 +254,19 @@ class TestParseNavManeuver(OpenpilotTestCase):
     m = parse_nav_maneuver(mtype, modifier, distance)
     assert m.kind == kind
     assert m.side == side
+    assert m.primary_text == ""
+
+  def test_primary_text_in_key(self):
+    """Same turn-right onto a different street must change the maneuver key."""
+    a = parse_nav_maneuver("turn", "right", 232., primary_text="Fields Boulevard")
+    b = parse_nav_maneuver("turn", "right", 521., primary_text="North State Street")
+    assert a.key != b.key
+    assert a.primary_text == "Fields Boulevard"
+    assert b.primary_text == "North State Street"
+    # Empty / omitted primary_text stays backwards-compatible
+    c = parse_nav_maneuver("turn", "right", 250.)
+    d = parse_nav_maneuver("turn", "right", 250., primary_text="")
+    assert c.key == d.key
 
   def test_notification_does_not_trigger_exit(self):
     m = parse_nav_maneuver("notification", "slight right", 180.)
@@ -1024,12 +1041,44 @@ class TestDeadReckonedDistance(OpenpilotTestCase):
       dr.update(100.0, 20.0, DT_MDL, recv_time=1.0)
     before = dr.estimated
     assert before is not None and before < 100.0
-    # Huge GPS jump upward — must not snap the full amount in one frame
-    d, is_tick = dr.update(200.0, 20.0, DT_MDL, recv_time=2.0)
+    # Moderate GPS jump upward (below reroute threshold) — must not snap fully
+    raw_new = before + 25.0
+    assert raw_new - before < REANCHOR_REROUTE_JUMP_M
+    d, is_tick = dr.update(raw_new, 20.0, DT_MDL, recv_time=2.0)
     assert is_tick
-    assert d < 200.0
+    assert not dr.did_reroute_jump
+    assert d < raw_new
     assert d > before  # progressed toward raw
     assert d <= before + 20.0  # rate-limited step from pre-jump estimate
+
+  def test_reroute_jump_snaps_immediately(self):
+    """Dec 29 Fields Blvd 210→521 m: soft re-anchor can never catch up at 38 mph."""
+    dr = DeadReckonedDistance()
+    v = 38.4 * CV.MPH_TO_MS
+    d0, _ = dr.update(210.0, v, DT_MDL, recv_time=1.0)
+    assert abs(d0 - 210.0) < 1e-6
+    # Coast ~1 s at city speed (~17 m) so estimated drifts below raw
+    for _ in range(19):
+      dr.update(210.0, v, DT_MDL, recv_time=1.0)
+    before = dr.estimated
+    assert before is not None and before < 210.0
+    # Reroute: North State Street at 521 m
+    d1, is_tick = dr.update(521.0, v, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert dr.did_reroute_jump
+    assert abs(d1 - 521.0) < 1e-6
+
+  def test_reroute_jump_stale_apex_to_ellis(self):
+    """Dec 29 stale 12–14 m left → Ellis Dr 250 m snaps immediately."""
+    dr = DeadReckonedDistance()
+    v = 15.0 * CV.MPH_TO_MS
+    dr.update(14.0, v, DT_MDL, recv_time=1.0)
+    for _ in range(5):
+      dr.update(14.0, v, DT_MDL, recv_time=1.0)
+    d, is_tick = dr.update(250.0, v, DT_MDL, recv_time=2.0)
+    assert is_tick
+    assert dr.did_reroute_jump
+    assert abs(d - 250.0) < 1e-6
 
   def test_clamps_at_zero(self):
     dr = DeadReckonedDistance()
@@ -1428,7 +1477,10 @@ class TestRoundabout(OpenpilotTestCase):
     v = target_speed_from_geometry(NavManeuverKind.ROUNDABOUT, geom, "right")
     assert abs(v - FALLBACK_ROUNDABOUT_DEFAULT) < 1e-6 or v <= ROUNDABOUT_SPEED_MAX
     mph = v * CV.MS_TO_MPH
-    assert 12.0 - 0.5 <= mph <= 15.0 + 0.5
+    # Fortville Pike fix: 11–12 mph band (was 13–15) to cut exit unwind rate
+    assert 11.0 - 0.5 <= mph <= 12.0 + 0.5
+    assert ROUNDABOUT_SPEED_MAX == 12.0 * CV.MPH_TO_MS
+    assert FALLBACK_ROUNDABOUT_DEFAULT == 11.0 * CV.MPH_TO_MS
 
   def test_roundabout_desire_never_fires(self):
     """Roundabout is slowdown-only: never inject turnLeft/turnRight (island cut)."""
@@ -1475,7 +1527,7 @@ class TestRoundabout(OpenpilotTestCase):
     assert d.turn_direction == TurnDirection.none
 
   def test_roundabout_slowdown_active_without_confirm_prompt(self):
-    """Slowdown still approaches 12–15 mph; HUD never prompts Signal to take turn."""
+    """Slowdown still approaches 11–12 mph; HUD never prompts Signal to take turn."""
     enable_nav_guided()
     ctrl = NavGuidedSlowdown()
     ctrl.enabled = True
@@ -2605,3 +2657,143 @@ class TestGeometrySideMismatch(OpenpilotTestCase):
       route, lon, lat, dist, maneuver_modifier="right", kind=NavManeuverKind.TURN,
     )
     assert not mismatched.valid
+
+
+class TestDec29RerouteHold(OpenpilotTestCase):
+  """Reproduce route 00000063 Dec 29 9:51–9:54 PM ET stale-maneuver holds.
+
+  Live rlog: navInstruction switched streets / distances but navGuided kept
+  counting down the old apex and braked hard (38.4→14.9 mph, then →5.0 mph).
+  """
+
+  def test_fields_blvd_to_north_state_releases_slowdown(self):
+    """Fields Boulevard turn-right 232 m → North State Street 521 m at 38.4 mph.
+
+    primary_text changes the maneuver key AND the distance re-anchors to 521 m;
+    slowdown must soft-release instead of holding a stale ~210 m countdown.
+    """
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    v = 38.4 * CV.MPH_TO_MS
+    cs = DummyCarState(vEgo=v)
+    now = 100.0
+    recv = 100.0
+
+    # Approach Fields Blvd — enter active slowdown inside the start window
+    for dist in (232.0, 220.0, 210.0):
+      sm = FakeSM(
+        DummyNav("turn", "right", dist, maneuverPrimaryText="Fields Boulevard"),
+        recv_time=recv, car_state=cs,
+      )
+      ctrl.frame = max(ctrl.frame, 1)
+      ctrl.update(sm, True, False, v, -0.3, 25.0, now=now)
+      # Advance 1 Hz navd tick + 20 Hz coast
+      for _ in range(19):
+        now += DT_MDL
+        ctrl.frame += 1
+        ctrl.update(sm, True, False, v, -0.3, 25.0, now=now)
+      recv += 1.0
+      now += DT_MDL
+      ctrl.frame += 1
+
+    assert ctrl.is_active or ctrl._releasing or ctrl.maneuver_distance < 220.0
+    assert abs(ctrl.maneuver_distance - ctrl._distance.estimated) < 1e-3 or ctrl.maneuver_distance > 0.0
+    held = ctrl._distance.estimated
+    assert held is not None and held < 232.0
+
+    # Reroute: same turn-right kind/side, different street + 521 m
+    sm_new = FakeSM(
+      DummyNav("turn", "right", 521.0, maneuverPrimaryText="North State Street"),
+      recv_time=recv, car_state=cs,
+    )
+    ctrl.update(sm_new, True, False, v, -0.3, 25.0, now=now)
+    assert abs(ctrl._distance.estimated - 521.0) < 1e-3
+    # Outside start_m → soft-release (not hard-brake toward a stale 14.9 mph)
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET or ctrl._releasing
+    # Must not keep commanding a low target as if still at ~210 m
+    if ctrl.output_v_target < V_CRUISE_UNSET - 1.0:
+      assert ctrl.output_v_target > 14.9 * CV.MPH_TO_MS
+
+  def test_ellis_dr_street_name_change_releases(self):
+    """Stale 12–14 m left → Ellis Dr 250 m with street-name change."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    v = 20.0 * CV.MPH_TO_MS
+    cs = DummyCarState(vEgo=v)
+    now = 50.0
+    sm0 = FakeSM(
+      DummyNav("turn", "left", 14.0, maneuverPrimaryText="Old Street"),
+      recv_time=50.0, car_state=cs,
+    )
+    ctrl.frame = 1
+    ctrl.update(sm0, True, False, v, -0.5, 25.0, now=now)
+    assert ctrl.is_active
+    assert ctrl._distance.estimated is not None
+    assert ctrl._distance.estimated < 20.0
+
+    sm1 = FakeSM(
+      DummyNav("turn", "left", 250.0, maneuverPrimaryText="Ellis Dr"),
+      recv_time=51.0, car_state=cs,
+    )
+    ctrl.frame += 1
+    ctrl.update(sm1, True, False, v, -0.5, 25.0, now=now + 1.0)
+    assert abs(ctrl._distance.estimated - 250.0) < 1e-3
+    # 250 m is outside the turn start window at 20 mph → release, not 5 mph brake
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET or ctrl._releasing
+
+  def test_ellis_dr_same_empty_name_reroute_jump_fallback(self):
+    """Same/empty street name: REANCHOR_REROUTE_JUMP_M must still snap + release.
+
+    Covers the independent distance-jump path when primary_text does not change
+    the maneuver key (both empty).
+    """
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    v = 18.0 * CV.MPH_TO_MS
+    cs = DummyCarState(vEgo=v)
+    now = 50.0
+    sm0 = FakeSM(
+      DummyNav("turn", "left", 12.0, maneuverPrimaryText=""),
+      recv_time=50.0, car_state=cs,
+    )
+    ctrl.frame = 1
+    ctrl.update(sm0, True, False, v, -0.5, 25.0, now=now)
+    assert ctrl.is_active
+    # Coast a few frames on the same tick so estimated drifts slightly
+    for _ in range(5):
+      now += DT_MDL
+      ctrl.frame += 1
+      ctrl.update(sm0, True, False, v, -0.5, 25.0, now=now)
+    before = ctrl._distance.estimated
+    assert before is not None and before <= 12.0
+
+    # Same key (empty primary_text), huge upward distance jump
+    sm1 = FakeSM(
+      DummyNav("turn", "left", 250.0, maneuverPrimaryText=""),
+      recv_time=51.0, car_state=cs,
+    )
+    ctrl.frame += 1
+    ctrl.update(sm1, True, False, v, -0.5, 25.0, now=now + DT_MDL)
+    assert ctrl._distance.did_reroute_jump or abs(ctrl._distance.estimated - 250.0) < 1e-3
+    assert abs(ctrl._distance.estimated - 250.0) < 1e-3
+    assert not ctrl.is_active
+    assert ctrl.output_v_target == V_CRUISE_UNSET or ctrl._releasing
+    # Desire latch must also clear on same-key reroute jump
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.frame = 1
+    d.update(cs, True, DummyNav("turn", "left", 12.0), nav_fresh=True, nav_recv_time=1.0)
+    assert d._in_desire_window or d.estimated_distance is not None
+    d._in_desire_window = True
+    d._suppressed = True
+    d._exit_lc_done = True
+    d.update(cs, True, DummyNav("turn", "left", 250.0), nav_fresh=True, nav_recv_time=2.0)
+    assert abs((d.estimated_distance or -1.0) - 250.0) < 1e-3
+    assert not d._suppressed
+    assert not d._exit_lc_done
+    assert not d._in_desire_window

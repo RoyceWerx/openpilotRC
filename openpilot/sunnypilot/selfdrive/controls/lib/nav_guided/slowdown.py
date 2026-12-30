@@ -515,7 +515,10 @@ class NavGuidedSlowdown:
 
     ni = sm["navInstruction"]
     raw_distance = ni.maneuverDistance
-    maneuver = parse_nav_maneuver(ni.maneuverType, ni.maneuverModifier, raw_distance)
+    maneuver = parse_nav_maneuver(
+      ni.maneuverType, ni.maneuverModifier, raw_distance,
+      primary_text=getattr(ni, "maneuverPrimaryText", ""),
+    )
     if not maneuver.valid:
       if self._begin_or_continue_release(v_ego, v_cruise):
         return
@@ -529,6 +532,7 @@ class NavGuidedSlowdown:
       self._distance.reset()
       self._last_raw_tick_time = None
       self._in_desire_window = False
+      self._pre_action.reset()
 
     recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
     if recv <= 0.0:
@@ -540,6 +544,14 @@ class NavGuidedSlowdown:
         return
       self._reset_output()
       return
+
+    # Same-key upward reroute jump (empty/unchanged street name): snap already
+    # happened in DeadReckonedDistance — clear latches so we don't keep a stale
+    # slowdown / desire window from the previous countdown.
+    if self._distance.did_reroute_jump:
+      self._frozen.reset()
+      self._in_desire_window = False
+      self._pre_action.reset()
 
     # Frozen-distance guard samples *raw* navd ticks only (not coasted estimates)
     if is_raw_tick:

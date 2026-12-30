@@ -337,6 +337,7 @@ class NavGuidedDesire:
       nav_instruction.maneuverType,
       nav_instruction.maneuverModifier,
       raw_distance,
+      primary_text=getattr(nav_instruction, "maneuverPrimaryText", ""),
     )
     if not maneuver.valid:
       self._reset_maneuver_state()
@@ -348,7 +349,8 @@ class NavGuidedDesire:
 
     # Maneuver change → clear suppress / exit-LC latch / confirm hold.
     # Critical for exit → immediate turn/roundabout chains: a stale exit-LC
-    # latch must never block the following turn desire.
+    # latch must never block the following turn desire. primary_text is part of
+    # the key so Fields Blvd → North State St (same turn-right) resets too.
     if self._maneuver_key != maneuver.key:
       self._maneuver_key = maneuver.key
       self._reset_maneuver_state()
@@ -364,6 +366,17 @@ class NavGuidedDesire:
       self._prev_left_blinker = CS.leftBlinker
       self._prev_right_blinker = CS.rightBlinker
       return
+
+    # Same-key upward reroute jump: distance already snapped; clear latches so
+    # a stale near-apex window / suppress / exit-LC done flag can't linger.
+    if self._distance.did_reroute_jump:
+      self._suppressed = False
+      self._exit_lc_done = False
+      self._confirm_latched = False
+      self._confirm_hold_s = 0.0
+      self._in_desire_window = False
+      self._frozen.reset()
+      self._reset_pre_action()
 
     if is_raw_tick:
       now_t = now if now is not None else time.monotonic()
