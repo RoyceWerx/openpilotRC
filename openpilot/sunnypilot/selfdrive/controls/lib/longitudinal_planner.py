@@ -148,12 +148,14 @@ class LongitudinalPlannerSP:
     CS = sm['carState']
     gas_pressed = bool(CS.gasPressed)
     long_override = bool(sm['carControl'].cruiseControl.override)
-    radar_state_ok = bool(sm.valid.get('radarState', True))
+    long_active = bool(sm['carControl'].longActive)
+    # Both alive and valid — valid alone misses a stopped/stale radar publisher
+    radar_state_ok = bool(sm.alive.get('radarState', False) and sm.valid.get('radarState', False))
 
     tracks = None
     radar_tracks_ok = False
     if 'radarTracks' in sm.data:
-      radar_tracks_ok = bool(sm.valid.get('radarTracks', False))
+      radar_tracks_ok = bool(sm.alive.get('radarTracks', False) and sm.valid.get('radarTracks', False))
       if radar_tracks_ok:
         tracks = sm['radarTracks'].points
 
@@ -164,6 +166,7 @@ class LongitudinalPlannerSP:
       gas_pressed=gas_pressed,
       long_override=long_override,
       radar_valid=radar_state_ok,
+      long_active=long_active,
     )
     a = self.cutin_anticipation.update(
       a,
@@ -173,6 +176,7 @@ class LongitudinalPlannerSP:
       long_override=long_override,
       # Missing radarTracks subscription → treat as not-ok so cut-in stays idle (safe)
       radar_valid=radar_state_ok and radar_tracks_ok,
+      long_active=long_active,
     )
     return float(a)
 

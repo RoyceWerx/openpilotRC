@@ -1,31 +1,37 @@
 """Early regen-first stopped/crawling-lead glide for Rivian one-pedal feel.
 
-When ``radarState.leadOne`` is valid and stopped or crawling (``vLead < 2.0``)
-inside 110 m while ego is approaching, ease in a smooth ``-0.4`` to ``-1.1``
-m/s² regen request earlier than stock MPC would typically demand.
+When ``radarState.leadOne`` is valid and stopped or crawling
+(``-0.5 <= vLead < 2.0``), in-lane (``|yRel| <= 1.5``), inside 110 m, and ego
+is approaching above crawl speed, ease in a smooth ``-0.4`` to ``-1.1`` m/s²
+regen request via a jerk-limited comfort ceiling.
 
 Hard safety rules (never violated):
-  * Strictly decel-only: ``min(planned_accel, glide_accel)``
-  * Preserve 100% of harder braking / AEB / tight-TTC authority
-  * Instant yield on gas override, lead loss, or stale radar
+  * Strictly decel-only: ``min(planned_accel, comfort_ceiling)``
+  * Preserve 100% of harder braking / AEB / tight-TTC authority (instant downward bypass)
+  * Clean reset when not longActive / gas override / stale radar
+  * Smooth upward release on lead loss / flicker / fade (no command snap)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
 
-# Planner model tick (20 Hz). Kept as a constant so this module stays free of
-# openpilot.common.realtime imports for offline replay / lightweight unit tests.
-DT_DEFAULT = 0.05
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel.comfort_ceiling import (
+  COMFORT_JERK_MAX,
+  ComfortCeiling,
+  DT_DEFAULT,
+)
 
 GLIDE_D_REL_MAX = 110.0  # m — start considering early regen inside this range
 GLIDE_D_REL_FULL = 45.0  # m — full glide intensity by this distance
-GLIDE_V_LEAD_MAX = 2.0  # m/s — stopped or crawling lead
+GLIDE_V_LEAD_MAX = 2.0  # m/s — stopped or crawling lead (exclusive upper)
+GLIDE_V_LEAD_MIN = -0.5  # m/s — exclude oncoming (large negative vLead)
+GLIDE_Y_REL_MAX = 1.5  # m — in-lane lead only
+GLIDE_V_EGO_MIN = 2.0  # m/s — no glide during standstill / crawl launch
 GLIDE_ACCEL_LIGHT = -0.4  # m/s² — soft entry one-pedal regen
 GLIDE_ACCEL_STRONG = -1.1  # m/s² — stronger early regen when close / closing fast
 GLIDE_V_CLOSE_FULL = 12.0  # m/s closing speed that saturates closing-speed ramp
-GLIDE_ENTRY_TAU_S = 0.55  # s — smooth blend-in time constant
-GLIDE_EXIT_TAU_S = 0.35  # s — slightly faster blend-out when conditions soften
+LEAD_CONFIRM_S = 0.15  # s — brief presence confirmation (rejects 1-frame switches)
 
 
 def _smoothstep(x: float) -> float:
@@ -42,6 +48,7 @@ class LeadSnapshot:
   """Minimal lead view for offline replay (avoids cereal dependency in tests)."""
   present: bool
   d_rel: float
+  y_rel: float
   v_rel: float
   v_lead: float
 
@@ -49,7 +56,7 @@ class LeadSnapshot:
 def lead_from_msg(lead: Any) -> LeadSnapshot:
   """Extract a LeadSnapshot from a cereal LeadData-like object or mapping."""
   if lead is None:
-    return LeadSnapshot(False, 0.0, 0.0, 0.0)
+    return LeadSnapshot(False, 0.0, 0.0, 0.0, 0.0)
 
   def _g(name: str, alt: str | None = None, default: float = 0.0) -> float:
     if hasattr(lead, name):
@@ -67,119 +74,105 @@ def lead_from_msg(lead: Any) -> LeadSnapshot:
   return LeadSnapshot(
     present=present,
     d_rel=_g("dRel", "d_rel"),
+    y_rel=_g("yRel", "y_rel"),
     v_rel=_g("vRel", "v_rel"),
     v_lead=_g("vLead", "v_lead"),
   )
 
 
 class StoppedLeadGlide:
-  """Stateful early regen glide behind a stopped/crawling lead.
+  """Stateful early regen glide behind a stopped/crawling in-lane lead."""
 
-  Call ``update(planned_accel, ...)`` every planner frame. Returns the
-  comfort-blended accel (never greater than ``planned_accel`` when gliding).
-  """
-
-  def __init__(self, dt: float = DT_DEFAULT):
+  def __init__(self, dt: float = DT_DEFAULT, jerk_max: float = COMFORT_JERK_MAX):
     self.dt = float(dt)
+    self.ceiling = ComfortCeiling(dt=self.dt, jerk_max=jerk_max)
+    self.confirm_s = 0.0
     self.active = False
-    self.blend = 0.0  # 0..1 smooth engagement
-    self.glide_accel = 0.0  # last commanded glide ceiling (≤ 0 when active)
+    self.glide_accel = 0.0  # last comfort target (≤ 0 when desiring)
     self.last_reason = "idle"
+    self._prev_out: float | None = None
 
   def reset(self) -> None:
+    self.ceiling.reset()
+    self.confirm_s = 0.0
     self.active = False
-    self.blend = 0.0
     self.glide_accel = 0.0
     self.last_reason = "reset"
+    self._prev_out = None
 
-  def _desired_intensity(self, *, v_ego: float, lead: LeadSnapshot) -> tuple[float, float, str]:
-    """Return (intensity 0..1, target_glide_accel ≤ 0, reason)."""
+  def _eligible(self, *, v_ego: float, lead: LeadSnapshot) -> tuple[bool, str]:
     if not lead.present:
-      return 0.0, 0.0, "no_lead"
-
+      return False, "no_lead"
+    if v_ego < GLIDE_V_EGO_MIN:
+      return False, "ego_too_slow"
+    if abs(lead.y_rel) > GLIDE_Y_REL_MAX:
+      return False, "lead_off_lane"
     if lead.v_lead >= GLIDE_V_LEAD_MAX:
-      return 0.0, 0.0, "lead_not_crawling"
-
+      return False, "lead_not_crawling"
+    if lead.v_lead < GLIDE_V_LEAD_MIN:
+      return False, "lead_oncoming"
     if lead.d_rel <= 0.0 or lead.d_rel > GLIDE_D_REL_MAX:
-      return 0.0, 0.0, "out_of_range"
-
-    # Approaching: relative closing (negative vRel) or absolute speed gap
+      return False, "out_of_range"
     closing = -lead.v_rel
     if closing < 0.15 and v_ego <= lead.v_lead + 0.15:
-      return 0.0, 0.0, "not_approaching"
+      return False, "not_approaching"
+    return True, "ok"
 
-    # Distance ramp: 0 at GLIDE_D_REL_MAX, 1 at/under GLIDE_D_REL_FULL
+  def _target_glide(self, *, v_ego: float, lead: LeadSnapshot) -> tuple[float, float]:
+    """Return (intensity 0..1, target_glide_accel ≤ 0)."""
+    closing = -lead.v_rel
     if lead.d_rel <= GLIDE_D_REL_FULL:
       dist_f = 1.0
     else:
       span = GLIDE_D_REL_MAX - GLIDE_D_REL_FULL
       dist_f = _smoothstep((GLIDE_D_REL_MAX - lead.d_rel) / span)
-
     close_f = _smoothstep(_clamp(closing / GLIDE_V_CLOSE_FULL, 0.0, 1.0))
-    # Weight closing speed so far-away slow approaches stay gentle
     intensity = _clamp(dist_f * (0.45 + 0.55 * close_f), 0.0, 1.0)
     target = GLIDE_ACCEL_LIGHT + (GLIDE_ACCEL_STRONG - GLIDE_ACCEL_LIGHT) * intensity
-    return intensity, float(target), "glide"
+    return intensity, float(target)
 
   def update(self, planned_accel: float, *, v_ego: float, lead: Any,
              gas_pressed: bool = False, long_override: bool = False,
-             radar_valid: bool = True) -> float:
-    """Blend a regen-first glide under the planned accel (decel-only).
-
-    Args:
-      planned_accel: accel already selected by cruise/MPC/e2e min-blend.
-      v_ego: ego speed (m/s).
-      lead: cereal LeadData-like or LeadSnapshot / dict with present/dRel/vRel/vLead.
-      gas_pressed / long_override: instant yield (driver has authority).
-      radar_valid: False when radarState is stale/invalid → instant yield.
-
-    Returns:
-      Comfort-blended accel. Always ``<= planned_accel`` when glide is engaged;
-      equal to ``planned_accel`` when yielding or inactive.
-    """
+             radar_valid: bool = True, long_active: bool = True) -> float:
+    """Blend a regen-first glide under the planned accel (decel-only)."""
     planned = float(planned_accel)
 
-    if gas_pressed or long_override:
+    if (not long_active) or gas_pressed or long_override:
       self.reset()
-      self.last_reason = "gas_override" if gas_pressed else "long_override"
+      if not long_active:
+        self.last_reason = "not_long_active"
+      else:
+        self.last_reason = "gas_override" if gas_pressed else "long_override"
+      self._prev_out = planned
       return planned
 
     if not radar_valid:
       self.reset()
       self.last_reason = "stale_radar"
+      self._prev_out = planned
       return planned
 
     snap = lead if isinstance(lead, LeadSnapshot) else lead_from_msg(lead)
-    if not snap.present:
-      # Instant yield on lead loss (do not keep coasting regen at a ghost lead)
-      self.reset()
-      self.last_reason = "lead_lost"
-      return planned
+    eligible, reason = self._eligible(v_ego=float(v_ego), lead=snap)
 
-    intensity, target_glide, reason = self._desired_intensity(v_ego=float(v_ego), lead=snap)
-
-    # Smooth entry / exit of the blend factor (never an abrupt regen step)
-    if intensity > 1e-4:
-      alpha = self.dt / (GLIDE_ENTRY_TAU_S + self.dt)
-      self.blend = self.blend + alpha * (intensity - self.blend)
-      self.active = True
-      self.last_reason = reason
+    if eligible:
+      self.confirm_s += self.dt
     else:
-      alpha = self.dt / (GLIDE_EXIT_TAU_S + self.dt)
-      self.blend = self.blend + alpha * (0.0 - self.blend)
-      if self.blend < 0.02:
-        self.blend = 0.0
-        self.active = False
-        self.glide_accel = 0.0
-        self.last_reason = reason
-        return planned
-      self.last_reason = f"exiting:{reason}"
+      self.confirm_s = 0.0
 
-    # Blended glide ceiling between 0 (no effect) and target_glide
-    glide = target_glide * self.blend if intensity > 1e-4 else GLIDE_ACCEL_LIGHT * self.blend
-    # Keep glide in the one-pedal regen band even during exit
-    glide = _clamp(glide, GLIDE_ACCEL_STRONG, 0.0)
-    self.glide_accel = float(glide)
+    confirmed = eligible and self.confirm_s + 1e-9 >= LEAD_CONFIRM_S
+    if confirmed:
+      _intensity, target = self._target_glide(v_ego=float(v_ego), lead=snap)
+      self.glide_accel = target
+      self.last_reason = "glide"
+      seed = self._prev_out if self.ceiling.ceiling is None else None
+      out = self.ceiling.update(planned, target, seed=seed)
+    else:
+      self.glide_accel = 0.0
+      self.last_reason = reason if not eligible else "confirming"
+      # Smooth release on lead loss / flicker / not-yet-confirmed (no snap to planned)
+      out = self.ceiling.update(planned, None)
 
-    # Strictly decel-only vs planner — harder braking / tight TTC always wins
-    return float(min(planned, glide))
+    self.active = self.ceiling.active
+    self._prev_out = out
+    return float(out)

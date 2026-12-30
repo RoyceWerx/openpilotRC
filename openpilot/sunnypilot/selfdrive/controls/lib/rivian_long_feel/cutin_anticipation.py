@@ -7,18 +7,23 @@ throttle with a gentle ``-0.3 m/s²`` regen ceiling before the bumper crosses
 the lane line.
 
 Hard safety rules (never violated):
-  * Strictly decel-only: ``min(planned_accel, cutin_accel)``
+  * Strictly decel-only: ``min(planned_accel, comfort_ceiling)``
   * Never weaken or delay harder braking once the vehicle becomes leadOne
-  * Ignore stationary objects, receding vehicles, and laterally diverging tracks
-  * Persistence filter rejects single-frame radar noise (``< 0.3 s``)
-  * Instant yield on gas override or stale/missing radar
+  * Ignore stationary / oncoming (``v_track = vEgo+vRel < 1.5``), receding
+    (``vRel >= 0``), and clearly laterally diverging tracks
+  * Noise-tolerant EMA convergence (single-frame jitter does not wipe history)
+  * Clean reset when not longActive / gas override / stale radar
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-DT_DEFAULT = 0.05
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel.comfort_ceiling import (
+  COMFORT_JERK_MAX,
+  ComfortCeiling,
+  DT_DEFAULT,
+)
 
 CUTIN_Y_REL_MIN = 1.8  # m — inside ego lane is leadOne's job; start adjacent here
 CUTIN_Y_REL_MAX = 3.2  # m — beyond ~one lane is ignored
@@ -26,10 +31,12 @@ CUTIN_Y_REL_EXIT = 3.5  # m — hysteresis: stay active a bit past entry band
 CUTIN_Y_REL_ENTER_LANE = 1.5  # m — once this close laterally, cut-in is "in lane"
 CUTIN_PERSIST_S = 0.3  # s — converging evidence required before arming
 CUTIN_ACCEL = -0.3  # m/s² — soft regen ceiling while anticipating
-CUTIN_ENTRY_TAU_S = 0.40  # s — smooth engagement
-CUTIN_EXIT_TAU_S = 0.50  # s — smooth release to avoid chatter
-CUTIN_STATIONARY_V_ABS = 1.0  # m/s — |v_ego + vRel| below this ⇒ stationary (reject)
-CUTIN_LAT_CONV_EPS = 0.02  # m/frame-ish — minimum |y| shrink to count as converging
+CUTIN_V_TRACK_MIN = 1.5  # m/s — same-direction moving traffic only (rejects stationary + oncoming)
+CUTIN_Y_JITTER = 0.08  # m — tolerate small outward radar noise without wiping history
+CUTIN_OUTWARD_FRAMES = 2  # consecutive clear-outward frames before hard reset
+CUTIN_EMA_ALPHA = 0.35  # EMA on |yRel| for noise-tolerant inward tracking
+CUTIN_INWARD_EPS = 0.01  # m — EMA inward step that grows the persistence timer
+CUTIN_NET_INWARD_MIN = 0.05  # m — require net EMA inward from window start by confirm time
 CUTIN_D_REL_MAX = 80.0  # m — ignore far adjacent clutter
 CUTIN_D_REL_MIN = 4.0  # m — ignore bumper/glitch points
 
@@ -49,7 +56,10 @@ class TrackSnapshot:
 @dataclass
 class _TrackMemory:
   y_abs: float
+  y_ema: float
+  y0_ema: float
   converging_s: float
+  outward_streak: int
   last_seen_s: float
 
 
@@ -92,25 +102,27 @@ def tracks_from_msg(points: Iterable[Any] | None) -> list[TrackSnapshot]:
 
 
 class CutInAnticipation:
-  """Stateful adjacent-lane cut-in soft regen with persistence + hysteresis."""
+  """Stateful adjacent-lane cut-in soft regen with EMA persistence + comfort slew."""
 
-  def __init__(self, dt: float = DT_DEFAULT):
+  def __init__(self, dt: float = DT_DEFAULT, jerk_max: float = COMFORT_JERK_MAX):
     self.dt = float(dt)
+    self.ceiling = ComfortCeiling(dt=self.dt, jerk_max=jerk_max)
     self.active = False
-    self.blend = 0.0
     self.cutin_accel = 0.0
     self.confirmed_track_id: int | None = None
     self.last_reason = "idle"
     self._mem: dict[int, _TrackMemory] = {}
     self._time_s = 0.0
+    self._prev_out: float | None = None
 
   def reset(self) -> None:
+    self.ceiling.reset()
     self.active = False
-    self.blend = 0.0
     self.cutin_accel = 0.0
     self.confirmed_track_id = None
     self.last_reason = "reset"
     self._mem.clear()
+    self._prev_out = None
 
   def _prune_stale(self) -> None:
     stale = [tid for tid, m in self._mem.items() if (self._time_s - m.last_seen_s) > 0.35]
@@ -119,25 +131,23 @@ class CutInAnticipation:
     if self.confirmed_track_id is not None and self.confirmed_track_id not in self._mem:
       self.confirmed_track_id = None
 
-  def _is_stationary(self, v_ego: float, v_rel: float) -> bool:
-    return abs(float(v_ego) + float(v_rel)) < CUTIN_STATIONARY_V_ABS
-
   def _update_track(self, v_ego: float, tr: TrackSnapshot) -> bool:
-    """Update persistence for one track. Returns True if this track is confirmed converging."""
+    """Update EMA persistence for one track. True if confirmed converging cut-in."""
     y_abs = abs(tr.y_rel)
+    v_track = float(v_ego) + float(tr.v_rel)
 
     # Hard rejects every frame (do not accumulate persistence)
     if tr.d_rel < CUTIN_D_REL_MIN or tr.d_rel > CUTIN_D_REL_MAX:
       self._mem.pop(tr.track_id, None)
       return False
-    if self._is_stationary(v_ego, tr.v_rel):
+    # Same-direction moving traffic only — rejects stationary AND oncoming
+    if v_track < CUTIN_V_TRACK_MIN:
       self._mem.pop(tr.track_id, None)
       return False
-    if tr.v_rel >= 0.0:  # receding or matched speed — not a cut-in threat
+    if tr.v_rel >= 0.0:  # not closing longitudinally
       self._mem.pop(tr.track_id, None)
       return False
 
-    # Lateral band with hysteresis for already-confirmed track
     in_entry_band = CUTIN_Y_REL_MIN <= y_abs <= CUTIN_Y_REL_MAX
     in_hysteresis = (
       self.confirmed_track_id == tr.track_id and
@@ -149,49 +159,63 @@ class CutInAnticipation:
 
     mem = self._mem.get(tr.track_id)
     if mem is None:
-      self._mem[tr.track_id] = _TrackMemory(y_abs=y_abs, converging_s=0.0, last_seen_s=self._time_s)
+      self._mem[tr.track_id] = _TrackMemory(
+        y_abs=y_abs, y_ema=y_abs, y0_ema=y_abs,
+        converging_s=0.0, outward_streak=0, last_seen_s=self._time_s,
+      )
       return False
 
-    # Converging: |yRel| shrinking toward ego (and not already past lane center noise)
-    dy = mem.y_abs - y_abs  # positive ⇒ moving toward ego
+    # Noise-tolerant EMA of |yRel|
+    y_ema = CUTIN_EMA_ALPHA * y_abs + (1.0 - CUTIN_EMA_ALPHA) * mem.y_ema
+    dy_ema = mem.y_ema - y_ema  # positive ⇒ EMA moving toward ego
+    dy_raw = mem.y_abs - y_abs  # positive ⇒ raw inward this frame
     mem.last_seen_s = self._time_s
-    if dy >= CUTIN_LAT_CONV_EPS:
+
+    if dy_ema >= CUTIN_INWARD_EPS or dy_raw >= CUTIN_Y_JITTER:
+      # Clear inward motion (EMA and/or raw beyond jitter)
       mem.converging_s += self.dt
-    elif dy <= -CUTIN_LAT_CONV_EPS:
-      # Laterally diverging — reject
-      self._mem.pop(tr.track_id, None)
-      return False
-    # else: roughly flat lateral — hold timer, don't grow it
+      mem.outward_streak = 0
+    elif dy_raw <= -CUTIN_Y_JITTER:
+      # Clear outward beyond jitter band — tolerate 1–2 frames, then hard reset
+      mem.outward_streak += 1
+      if mem.outward_streak >= CUTIN_OUTWARD_FRAMES:
+        self._mem.pop(tr.track_id, None)
+        return False
+      # else: hold converging_s (do not wipe)
+    else:
+      # Flat / small jitter (< CUTIN_Y_JITTER) — hold timer, don't grow or wipe
+      mem.outward_streak = 0
 
     mem.y_abs = y_abs
-    return mem.converging_s + 1e-9 >= CUTIN_PERSIST_S
+    mem.y_ema = y_ema
+
+    if mem.converging_s + 1e-9 < CUTIN_PERSIST_S:
+      return False
+    # Require net inward progress over the window (guards against pure noise)
+    if (mem.y0_ema - mem.y_ema) < CUTIN_NET_INWARD_MIN:
+      return False
+    return True
 
   def update(self, planned_accel: float, *, v_ego: float, tracks: Iterable[Any] | None,
              gas_pressed: bool = False, long_override: bool = False,
-             radar_valid: bool = True) -> float:
-    """Soft cut-in regen ceiling under planned accel (decel-only).
-
-    Args:
-      planned_accel: accel from cruise/MPC/e2e min-blend (and possibly stopped-lead glide).
-      v_ego: ego speed (m/s).
-      tracks: iterable of RadarPoint-like objects (``radarTracks.points``).
-      gas_pressed / long_override: instant yield.
-      radar_valid: False when radarTracks / radarState are stale → instant yield.
-
-    Returns:
-      Comfort-blended accel. Always ``<= planned_accel`` when cut-in is engaged.
-    """
+             radar_valid: bool = True, long_active: bool = True) -> float:
+    """Soft cut-in regen ceiling under planned accel (decel-only)."""
     planned = float(planned_accel)
     self._time_s += self.dt
 
-    if gas_pressed or long_override:
+    if (not long_active) or gas_pressed or long_override:
       self.reset()
-      self.last_reason = "gas_override" if gas_pressed else "long_override"
+      if not long_active:
+        self.last_reason = "not_long_active"
+      else:
+        self.last_reason = "gas_override" if gas_pressed else "long_override"
+      self._prev_out = planned
       return planned
 
     if not radar_valid:
       self.reset()
       self.last_reason = "stale_radar"
+      self._prev_out = planned
       return planned
 
     snaps = tracks_from_msg(tracks)
@@ -203,40 +227,31 @@ class CutInAnticipation:
     self._prune_stale()
 
     if confirmed:
-      # Prefer the closest converging cut-in candidate
       best = min(confirmed, key=lambda t: t.d_rel)
       self.confirmed_track_id = best.track_id
-      desire = 1.0
+      desire = True
       self.last_reason = f"cutin:{best.track_id}"
     elif (
       self.confirmed_track_id is not None
       and self.confirmed_track_id in seen_ids
       and self.confirmed_track_id in self._mem
     ):
-      # Hysteresis hold only while we still see the track this frame (prevents ghost hold)
-      desire = 1.0
+      desire = True
       self.last_reason = f"hold:{self.confirmed_track_id}"
     else:
-      desire = 0.0
+      desire = False
       if self.confirmed_track_id is not None and self.confirmed_track_id not in seen_ids:
         self.confirmed_track_id = None
       self.last_reason = "no_cutin"
 
-    if desire > 0.0:
-      alpha = self.dt / (CUTIN_ENTRY_TAU_S + self.dt)
-      self.blend = self.blend + alpha * (1.0 - self.blend)
-      self.active = True
+    if desire:
+      self.cutin_accel = CUTIN_ACCEL
+      seed = self._prev_out if self.ceiling.ceiling is None else None
+      out = self.ceiling.update(planned, CUTIN_ACCEL, seed=seed)
     else:
-      alpha = self.dt / (CUTIN_EXIT_TAU_S + self.dt)
-      self.blend = self.blend + alpha * (0.0 - self.blend)
-      if self.blend < 0.02:
-        self.blend = 0.0
-        self.active = False
-        self.cutin_accel = 0.0
-        return planned
+      self.cutin_accel = 0.0
+      out = self.ceiling.update(planned, None)
 
-    cutin = CUTIN_ACCEL * self.blend
-    self.cutin_accel = float(cutin)
-
-    # Strictly decel-only — if the cut-in becomes leadOne and MPC brakes harder, that wins
-    return float(min(planned, cutin))
+    self.active = self.ceiling.active
+    self._prev_out = out
+    return float(out)
