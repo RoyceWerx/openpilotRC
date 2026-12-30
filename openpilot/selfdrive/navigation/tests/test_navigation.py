@@ -345,6 +345,19 @@ class TestRouteEngine(unittest.TestCase):
       set_banner(instruction, banners, distance)
       self.assertEqual((instruction.maneuverPrimaryText, instruction.maneuverSecondaryText, instruction.showFull), expected)
 
+  def test_final_arrive_step_does_not_replay_previous_turn(self):
+    """Empty last-step bannerInstructions must leave maneuverType/modifier empty."""
+    self.load_route()
+    # Advance past the first maneuver onto the final arrive step (empty banners)
+    self.engine.last_position = (0.0012, 0)
+    self.engine.send_instruction()
+    self.assertEqual(self.engine.step_idx, 1)
+    self.engine.send_instruction()
+    instruction = self.last_message('navInstruction').navInstruction.to_dict()
+    self.assertEqual(instruction.get('maneuverType') or '', '')
+    self.assertEqual(instruction.get('maneuverModifier') or '', '')
+    self.assertEqual(instruction.get('maneuverPrimaryText') or '', '')
+
   def test_lanes(self):
     # Mapbox's lane guidance, as a sub-banner: four lanes, the right two take the exit
     sub = {'text': '', 'components': [

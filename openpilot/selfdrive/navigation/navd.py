@@ -424,14 +424,11 @@ class RouteEngine:
     along_geometry, _ = along_path(self.route_geometry[self.step_idx], self.last_position)
     distance_to_maneuver_along_geometry = step['distance'] - along_geometry
 
-    # Banner instructions are for the following maneuver step, don't use empty last step
-    banner_step = step
-    if not len(banner_step['bannerInstructions']) and self.step_idx == len(self.route) - 1:
-      banner_step = self.route[max(self.step_idx - 1, 0)]
-
-    # Current instruction
+    # Current instruction. The final arrive step often has empty bannerInstructions —
+    # do NOT replay the previous turn's banner (that left stale maneuverType/modifier
+    # all the way to the destination and made navGuided slow for a nonexistent turn).
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
-    set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry)
+    set_banner(msg.navInstruction, step['bannerInstructions'], distance_to_maneuver_along_geometry)
 
     # Upcoming maneuvers (incl. current) for chained off-ramp → turn/roundabout
     msg.navInstruction.allManeuvers = upcoming_maneuvers(

@@ -296,6 +296,9 @@ class NavGuidedSlowdown:
     self.output_v_target = V_CRUISE_UNSET
     self.output_a_target = 0.0
     self._clear_hud()
+    # Drop routeSource when navInstruction is invalid/stale/cleared so HUD
+    # never keeps a prior trip's rivian_google_maps / mapbox_fallback stamp.
+    self.route_source = ""
 
   def _begin_or_continue_release(self, v_ego: float, v_cruise: float) -> bool:
     """Multi-frame ease-out ramp toward cruise. Returns True while still releasing."""
@@ -322,8 +325,9 @@ class NavGuidedSlowdown:
     self._prev_a_cmd = self.a_target
     self.output_v_target = self.v_target
     self.output_a_target = self.a_target
-    self.awaiting_confirm = False
-    self.about_to_fire = False
+    # Clear stale turn HUD while the longitudinal release ramp continues.
+    # Callers may still set block_reason (e.g. STALE_NAV) immediately after.
+    self._clear_hud()
 
     if linear >= 1.0 - 1e-6:
       self._reset_output()
@@ -446,6 +450,16 @@ class NavGuidedSlowdown:
       self.block_reason = BLOCK_REASON_SPEED_HIGH
     else:
       self.block_reason = BLOCK_REASON_NONE
+
+    # Roundabout is slowdown-only (Level-2): never prompt "Signal to take turn"
+    # or arm about_to_fire — injecting turnLeft/turnRight cuts the center island.
+    if maneuver.kind == NavManeuverKind.ROUNDABOUT:
+      self.awaiting_confirm = False
+      self.about_to_fire = False
+      self._pre_action.reset()
+      self.chime_request = False
+      self.pre_action_s = 0.0
+      return
 
     # Shared ≤30° slight-* gentle-curve filter: never prompt a turn on a shallow highway curve
     gentle_skip = suppress_prompt or is_slight_gentle_curve(geometry, maneuver.maneuver_modifier)

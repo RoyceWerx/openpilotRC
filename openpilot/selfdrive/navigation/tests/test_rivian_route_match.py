@@ -364,3 +364,56 @@ def test_stop_advance_rewrites_handoff_even_if_polyline_hash_unchanged(tmp_path)
   assert data["stopIndex"] == 1
   assert data["destination"]["latitude"] == pytest.approx(2.0)
   assert data["hash"] == rm.polyline_hash(GOOGLE_POLY)
+
+
+def test_destination_writer_preserves_route_source_on_same_dest_refresh(tmp_path):
+  """rivian_bridge refresh must not clobber navd's routeSource for the same trip/dest."""
+  t, p = TripTracker(), FakeParams()
+  route_file = str(tmp_path / "rivian_nav_route.json")
+  w = DestinationWriter(p, route_file=route_file, clock=lambda: NOW)
+  feed(t, TRIP_INFO, trip_info(place(45.5, -122.6), polyline=GOOGLE_POLY, trip_id="trip-a"))
+  w.apply(t.target(), polyline=t.active_polyline())
+  rm.update_route_source(route_file, rm.ROUTE_SOURCE_RIVIAN)
+  assert json.loads(open(route_file).read())["routeSource"] == rm.ROUTE_SOURCE_RIVIAN
+
+  alt = "_p~iF~ps|U_ulLnnqC"
+  feed(t, TRIP_INFO, trip_info(place(45.5, -122.6), polyline=alt, trip_id="trip-a"), ts=NOW + 5)
+  w.apply(t.target(), polyline=t.active_polyline())
+  data = json.loads(open(route_file).read())
+  assert data["routeSource"] == rm.ROUTE_SOURCE_RIVIAN
+  assert data["hash"] == rm.polyline_hash(alt)
+
+
+def test_destination_writer_drops_route_source_on_dest_change(tmp_path):
+  t, p = TripTracker(), FakeParams()
+  route_file = str(tmp_path / "rivian_nav_route.json")
+  w = DestinationWriter(p, route_file=route_file, clock=lambda: NOW)
+  feed(t, TRIP_INFO, trip_info(place(45.5, -122.6), polyline=GOOGLE_POLY, trip_id="trip-a"))
+  w.apply(t.target(), polyline=t.active_polyline())
+  rm.update_route_source(route_file, rm.ROUTE_SOURCE_RIVIAN)
+
+  feed(t, TRIP_INFO, trip_info(place(47.6, -122.3), polyline=GOOGLE_POLY, trip_id="trip-b"), ts=NOW + 5)
+  w.apply(t.target(), polyline=t.active_polyline())
+  data = json.loads(open(route_file).read())
+  assert "routeSource" not in data
+
+
+def test_write_nav_route_handoff_preserves_route_source_when_unspecified(tmp_path):
+  path = str(tmp_path / "h.json")
+  dest = {"latitude": 43.252, "longitude": -126.453}
+  rm.write_nav_route_handoff(
+    path, polyline=GOOGLE_POLY, destination=dest, trip_id="t1",
+    updated_at=NOW, route_source=rm.ROUTE_SOURCE_RIVIAN,
+  )
+  # Refresh without route_source= — carry forward
+  rm.write_nav_route_handoff(
+    path, polyline="_p~iF~ps|U_ulLnnqC", destination=dest, trip_id="t1", updated_at=NOW + 1,
+  )
+  assert json.loads(open(path).read())["routeSource"] == rm.ROUTE_SOURCE_RIVIAN
+
+  # Destination change drops it
+  rm.write_nav_route_handoff(
+    path, polyline=GOOGLE_POLY, destination={"latitude": 40.0, "longitude": -120.0},
+    trip_id="t1", updated_at=NOW + 2,
+  )
+  assert "routeSource" not in json.loads(open(path).read())

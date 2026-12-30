@@ -1430,8 +1430,8 @@ class TestRoundabout(OpenpilotTestCase):
     mph = v * CV.MS_TO_MPH
     assert 12.0 - 0.5 <= mph <= 15.0 + 0.5
 
-  def test_roundabout_desire_fires_late_not_premature(self):
-    """Far from the island: no turn desire. Close in: blinker-confirm fires."""
+  def test_roundabout_desire_never_fires(self):
+    """Roundabout is slowdown-only: never inject turnLeft/turnRight (island cut)."""
     enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
     cs = DummyCarState(vEgo=7., rightBlinker=True)
 
@@ -1439,19 +1439,18 @@ class TestRoundabout(OpenpilotTestCase):
     d_far.enabled = True
     d_far.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
     d_far.frame = 1
-    # 80 m out — outside late roundabout window (≤55 / ≤40 for entry)
     d_far.update(cs, True, DummyNav("roundabout", "right", 80.), nav_fresh=True)
     assert d_far.turn_direction == TurnDirection.none
 
-    # Fresh controller at 28 m (inside entry cap) → fire
+    # Inside the old late window with matching blinker — still no turn desire
     d_near = NavGuidedDesire()
     d_near.enabled = True
     d_near.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
     d_near.frame = 1
     d_near.update(cs, True, DummyNav("roundabout", "right", 28.), nav_fresh=True)
-    assert d_near.turn_direction == TurnDirection.turnRight
+    assert d_near.turn_direction == TurnDirection.none
 
-  def test_exit_roundabout_in_window(self):
+  def test_exit_roundabout_never_fires_turn_desire(self):
     enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
     d = NavGuidedDesire()
     d.enabled = True
@@ -1460,7 +1459,7 @@ class TestRoundabout(OpenpilotTestCase):
     nav = DummyNav("exit roundabout", "left", 35.)
     cs = DummyCarState(vEgo=7., leftBlinker=True)
     d.update(cs, True, nav, nav_fresh=True)
-    assert d.turn_direction == TurnDirection.turnLeft
+    assert d.turn_direction == TurnDirection.none
 
   def test_roundabout_respects_bsm_and_edge(self):
     enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
@@ -1475,7 +1474,8 @@ class TestRoundabout(OpenpilotTestCase):
     d.update(cs_edge, True, nav, nav_fresh=True, right_edge=True)
     assert d.turn_direction == TurnDirection.none
 
-  def test_roundabout_slowdown_active(self):
+  def test_roundabout_slowdown_active_without_confirm_prompt(self):
+    """Slowdown still approaches 12–15 mph; HUD never prompts Signal to take turn."""
     enable_nav_guided()
     ctrl = NavGuidedSlowdown()
     ctrl.enabled = True
@@ -1487,6 +1487,31 @@ class TestRoundabout(OpenpilotTestCase):
     assert ctrl.maneuver_kind == int(NavManeuverKind.ROUNDABOUT)
     assert ctrl.target_speed <= ROUNDABOUT_SPEED_MAX + 1e-3
     assert ctrl.output_v_target < 18.0
+    assert not ctrl.awaiting_confirm
+    assert not ctrl.about_to_fire
+
+    # Close in, blinker-confirm mode, matching blinker — still no confirm prompt
+    for mtype in ("roundabout", "rotary", "roundabout turn", "exit roundabout"):
+      c = NavGuidedSlowdown()
+      c.enabled = True
+      c.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+      c.frame = 1
+      side = "left" if "exit" in mtype else "right"
+      cs = DummyCarState(vEgo=7., leftBlinker=(side == "left"), rightBlinker=(side == "right"))
+      sm2 = FakeSM(DummyNav(mtype, side, 25.), recv_time=50.0, car_state=cs)
+      c.update(sm2, True, False, 7., 0., 20., now=51.0)
+      assert c.maneuver_kind == int(NavManeuverKind.ROUNDABOUT)
+      assert not c.awaiting_confirm
+      assert not c.about_to_fire
+
+    # Desire stays none even in Auto mode with matching blinker
+    enable_nav_guided(NavGuidedTriggerMode.AUTO)
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.trigger_mode = NavGuidedTriggerMode.AUTO
+    d.frame = 1
+    auto_tick(d, DummyCarState(vEgo=7., rightBlinker=True), DummyNav("rotary", "right", 28.))
+    assert d.turn_direction == TurnDirection.none
 
 
 class TestChainedManeuvers(OpenpilotTestCase):
@@ -2482,3 +2507,101 @@ class TestLiveImuYawAndGentleCurveParity(OpenpilotTestCase):
     ctrl._resolve_geometry = lambda *_a, **_k: geom  # type: ignore[method-assign]
     ctrl.update(sm, True, False, 8.0, 0., 25., now=100.0)
     assert not ctrl.awaiting_confirm
+
+
+def _polyline_left_angle(n_arm: int = 8) -> tuple[np.ndarray, float, float, float]:
+  """Northbound then westbound 90° left turn. Ego near the corner approach."""
+  north = np.linspace(-80.0, 0.0, n_arm)
+  west = np.linspace(0.0, -80.0, n_arm)
+  xy = np.vstack([
+    np.column_stack([np.zeros(n_arm), north]),
+    np.column_stack([west[1:], np.zeros(n_arm - 1)]),
+  ])
+  lat = xy[:, 1] / M_PER_DEG_LAT
+  lon = xy[:, 0] / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  return route, 0.0, -40.0 / M_PER_DEG_LAT, 40.0
+
+
+class TestReleaseClearsStaleHud(OpenpilotTestCase):
+  def test_empty_nav_during_release_clears_all_hud_fields(self):
+    """Stale/empty navInstruction during RELEASE_RAMP must clear HUD, keep soft release."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    sm = FakeSM(DummyNav("turn", "right", 90.), recv_time=99.5, car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm, True, False, 18., 0., 30., now=100.0)
+    assert ctrl.is_active
+    assert ctrl.maneuver_kind == int(NavManeuverKind.TURN)
+    assert ctrl.maneuver_direction != 0
+    assert ctrl.maneuver_distance > 0.0
+    start_v = ctrl.output_v_target
+
+    # Invalid maneuver → release ramp; HUD must not keep the old turn
+    sm_done = FakeSM(DummyNav("continue", "straight", 90.), recv_time=99.5,
+                     car_state=DummyCarState(vEgo=18.))
+    ctrl.update(sm_done, True, False, 18., 0., 30., now=100.0)
+    assert ctrl.output_v_target != V_CRUISE_UNSET  # longitudinal ramp still active
+    assert ctrl.output_v_target >= start_v - 1e-6
+    assert 0.0 < ctrl.output_a_target <= RELEASE_ACCEL + 1e-6
+    assert ctrl.maneuver_kind == 0
+    assert ctrl.maneuver_direction == 0
+    assert ctrl.maneuver_distance == 0.0
+    assert ctrl.geometry_turn_angle_deg == 0.0
+    assert ctrl.geometry_from_route is False
+    assert ctrl.target_speed == 0.0
+    assert not ctrl.awaiting_confirm
+    assert not ctrl.about_to_fire
+    assert not ctrl.lane_prep_active
+
+  def test_stale_nav_release_clears_hud_and_route_source(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    ctrl.route_source = "rivian_google_maps"
+    sm = FakeSM(DummyNav("turn", "left", 80.), recv_time=99.5, car_state=DummyCarState(vEgo=16.))
+    ctrl.update(sm, True, False, 16., 0., 28., now=100.0)
+    assert ctrl.is_active
+    sm_stale = FakeSM(DummyNav("turn", "left", 80.), recv_time=90.0, car_state=DummyCarState(vEgo=16.))
+    ctrl.update(sm_stale, True, False, 16., 0., 28., now=100.0)
+    assert ctrl.maneuver_kind == 0
+    assert ctrl.maneuver_direction == 0
+    assert ctrl.maneuver_distance == 0.0
+    assert ctrl.geometry_turn_angle_deg == 0.0
+    assert ctrl.geometry_from_route is False
+    assert ctrl.block_reason == BLOCK_REASON_STALE_NAV
+    # Full reset at end of ramp clears route_source
+    frames = int(RELEASE_RAMP_S / DT_MDL) + 3
+    for _ in range(frames):
+      ctrl.update(sm_stale, True, False, 16., 0., 28., now=100.0)
+    assert ctrl.output_v_target == V_CRUISE_UNSET
+    assert ctrl.route_source == ""
+
+
+class TestGeometrySideMismatch(OpenpilotTestCase):
+  def test_right_polyline_rejects_left_banner(self):
+    route, lon, lat, dist = _polyline_right_angle()
+    matched = analyze_route_geometry(
+      route, lon, lat, dist, maneuver_modifier="right", kind=NavManeuverKind.TURN,
+    )
+    assert matched.valid
+    assert matched.turn_angle_deg > 25.0  # compass: + = right
+    mismatched = analyze_route_geometry(
+      route, lon, lat, dist, maneuver_modifier="left", kind=NavManeuverKind.TURN,
+    )
+    assert not mismatched.valid
+    assert not mismatched.from_route
+
+  def test_left_polyline_rejects_right_banner(self):
+    route, lon, lat, dist = _polyline_left_angle()
+    matched = analyze_route_geometry(
+      route, lon, lat, dist, maneuver_modifier="left", kind=NavManeuverKind.TURN,
+    )
+    assert matched.valid
+    assert matched.turn_angle_deg < -25.0  # compass: - = left
+    mismatched = analyze_route_geometry(
+      route, lon, lat, dist, maneuver_modifier="right", kind=NavManeuverKind.TURN,
+    )
+    assert not mismatched.valid

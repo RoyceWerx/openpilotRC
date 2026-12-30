@@ -16,6 +16,7 @@ import math
 import os
 from typing import Any
 
+from openpilot.selfdrive.navigation.rivian_feed import carry_forward_route_source
 from openpilot.selfdrive.navigation.rivian_vehicle import decode_polyline
 
 # Written by DestinationWriter (rivian_bridge); read by navd. RAM-only, like rivian_live.json.
@@ -73,18 +74,30 @@ def write_nav_route_handoff(path: str, *, polyline: str, destination: dict[str, 
                             route_source: str | None = None,
                             stop_index: int | None = None,
                             stop_count: int | None = None) -> dict[str, Any]:
-  """Atomic write of the Rivian → navd handoff. Never logs coordinates."""
+  """Atomic write of the Rivian → navd handoff. Never logs coordinates.
+
+  When `route_source` is None, any existing non-empty routeSource for the same
+  destination (within DEST_MATCH_M) and tripId is carried forward so rivian_bridge
+  refreshes do not flicker HUD routeSource until navd restamps.
+  """
+  dest = {"latitude": float(destination["latitude"]), "longitude": float(destination["longitude"])}
   payload: dict[str, Any] = {
     "v": 1,
     "polyline": polyline,
     "hash": polyline_hash(polyline),
-    "destination": {"latitude": float(destination["latitude"]), "longitude": float(destination["longitude"])},
+    "destination": dest,
     "tripId": trip_id,
     "updated_at": float(updated_at) if updated_at is not None else 0.0,
     "source": "rivian_bridge",
   }
   if route_source is not None:
     payload["routeSource"] = route_source
+  else:
+    carried = carry_forward_route_source(
+      read_nav_route_handoff(path), destination=dest, trip_id=trip_id, match_m=DEST_MATCH_M,
+    )
+    if carried is not None:
+      payload["routeSource"] = carried
   if stop_index is not None:
     payload["stopIndex"] = int(stop_index)
   if stop_count is not None:
