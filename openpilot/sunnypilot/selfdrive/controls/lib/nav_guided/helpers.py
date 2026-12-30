@@ -79,6 +79,10 @@ class NavManeuver:
   distance: float  # m
   maneuver_type: str
   maneuver_modifier: str
+  # Normalized maneuverPrimaryText (street name). Included in `key` so a
+  # same-side turn onto a different street (Fields Blvd → North State St)
+  # resets slowdown / desire state instead of holding a stale countdown.
+  primary_text: str = ""
 
   @property
   def valid(self) -> bool:
@@ -87,7 +91,7 @@ class NavManeuver:
   @property
   def key(self) -> tuple:
     """Stable identity for maneuver-change resets (suppress / exit-LC latch)."""
-    return (self.kind, self.side, self.maneuver_type, self.maneuver_modifier)
+    return (self.kind, self.side, self.maneuver_type, self.maneuver_modifier, self.primary_text)
 
 
 def _side_from_modifier(modifier: str) -> NavManeuverSide:
@@ -101,37 +105,42 @@ def _side_from_modifier(modifier: str) -> NavManeuverSide:
 
 def parse_nav_maneuver(maneuver_type: str | None,
                        maneuver_modifier: str | None,
-                       maneuver_distance: float | None) -> NavManeuver:
+                       maneuver_distance: float | None,
+                       primary_text: str | None = None) -> NavManeuver:
   """Classify a navInstruction into turn / exit / roundabout / none.
 
   Fail-safe: missing type, unknown type, straight-only, or bad distance → NONE.
   Note: type == "notification" is NEVER treated as an exit — those are routine
   "keep left/right" highway prompts, not off-ramps.
+
+  `primary_text` defaults to "" for full backwards compatibility with callers
+  that only pass type / modifier / distance.
   """
   mtype = (maneuver_type or "").strip().lower()
   modifier = (maneuver_modifier or "").strip().lower()
+  primary = (primary_text or "").strip()
   try:
     distance = float(maneuver_distance) if maneuver_distance is not None else -1.0
   except (TypeError, ValueError):
     distance = -1.0
 
   if not mtype or distance < 0. or not (distance == distance):  # NaN check
-    return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, -1.0, mtype, modifier)
+    return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, -1.0, mtype, modifier, primary)
 
   side = _side_from_modifier(modifier)
   if side == NavManeuverSide.NONE:
-    return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier)
+    return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier, primary)
 
   if mtype in _TURN_TYPES:
-    return NavManeuver(NavManeuverKind.TURN, side, distance, mtype, modifier)
+    return NavManeuver(NavManeuverKind.TURN, side, distance, mtype, modifier, primary)
 
   if mtype in _ROUNDABOUT_TYPES:
-    return NavManeuver(NavManeuverKind.ROUNDABOUT, side, distance, mtype, modifier)
+    return NavManeuver(NavManeuverKind.ROUNDABOUT, side, distance, mtype, modifier, primary)
 
   if mtype in _EXIT_TYPES:
-    return NavManeuver(NavManeuverKind.EXIT, side, distance, mtype, modifier)
+    return NavManeuver(NavManeuverKind.EXIT, side, distance, mtype, modifier, primary)
 
-  return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier)
+  return NavManeuver(NavManeuverKind.NONE, NavManeuverSide.NONE, distance, mtype, modifier, primary)
 
 
 def next_chained_maneuver(all_maneuvers,

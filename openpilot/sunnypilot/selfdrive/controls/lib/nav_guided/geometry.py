@@ -61,8 +61,12 @@ TURN_SPEED_MAX = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MIN = 25.0 * CV.MPH_TO_MS
 EXIT_SPEED_MAX = 55.0 * CV.MPH_TO_MS
 ROUNDABOUT_SPEED_MIN = 8.0 * CV.MPH_TO_MS
-# Cap at 15 mph so a tight roundabout is never treated as a gentle curve
-ROUNDABOUT_SPEED_MAX = 15.0 * CV.MPH_TO_MS
+# Cap at 12 mph so a tight (~30–35 m) roundabout exit's required rack unwind
+# (dθ/dt ∝ v · dκ/ds) stays inside Rivian ACM/EPS real capability. At 15 mph
+# the model commanded 27–45° ahead of the rack on Fortville Pike (rlog 00000061).
+# 12 vs 15 mph cuts required unwind ~20% and lateral accel ~36% with zero EPS-
+# fault risk — do NOT raise ANGLE_LIMITS / EPAS rate caps to chase this lag.
+ROUNDABOUT_SPEED_MAX = 12.0 * CV.MPH_TO_MS
 
 # Ego projection against cached ENU: local window around last match, full scan on jump
 EGO_SEARCH_HALF_M = 80.0
@@ -82,8 +86,8 @@ FALLBACK_EXIT_SPEED = {
   "slight right": 50.0 * CV.MPH_TO_MS,
 }
 FALLBACK_EXIT_DEFAULT = 40.0 * CV.MPH_TO_MS
-# Sparse geometry: conservative roundabout entry (~12–15 mph band)
-FALLBACK_ROUNDABOUT_DEFAULT = 13.0 * CV.MPH_TO_MS
+# Sparse geometry: conservative roundabout entry (~11–12 mph band)
+FALLBACK_ROUNDABOUT_DEFAULT = 11.0 * CV.MPH_TO_MS
 
 # Heuristic turn angles (deg) when only the modifier is known
 FALLBACK_TURN_ANGLE_DEG = {
