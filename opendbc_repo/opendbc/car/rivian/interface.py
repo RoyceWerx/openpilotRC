@@ -46,8 +46,12 @@ class CarInterface(CarInterfaceBase):
 
     ret.longitudinalActuatorDelay = 0.25
     ret.stopAccel = -0.2
-    ret.longitudinalTuning.kiBP = [0.]
-    ret.longitudinalTuning.kiV = [0.2]
+    # Low-speed integral taper: measured cmd→aEgo delay is 0.43 s at 0–15 mph vs hardcoded
+    # 0.25 s actuator delay, which over-drives ki and spikes stop-and-go braking jerk.
+    # Half ki at standstill/crawl, ramp smoothly back to stock 0.20 by highway (~18 m/s).
+    # kpBP/kpV/kf left untouched.
+    ret.longitudinalTuning.kiBP = [0., 7., 18.]
+    ret.longitudinalTuning.kiV = [0.10, 0.16, 0.20]
 
     return ret
 

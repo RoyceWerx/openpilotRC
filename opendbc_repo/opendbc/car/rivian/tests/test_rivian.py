@@ -5,7 +5,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.rivian.fingerprints import FW_VERSIONS
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.values import CAR, R1S_WHEELBASE, WMI, ModelLine, ModelYear, match_fw_to_car_fuzzy, \
-                                       set_model_line_specs
+                                       rivian_vdm_feedforward_offset, set_model_line_specs
 
 GearShifter = structs.CarState.GearShifter
 D, R, P = GearShifter.drive, GearShifter.reverse, GearShifter.park
@@ -106,6 +106,10 @@ class TestEngageFeedback(unittest.TestCase):
     assert self._run(press, engageable=True, cruise=True) == []  # the ACM took it
 
 
+def _decode_acm_accel(dat: bytes) -> float:
+  return round(((dat[2] << 3) | (dat[3] >> 5)) * 0.01 - 10.24, 2)
+
+
 class TestLongitudinal(unittest.TestCase):
   def test_pedal_zeroes_accel_at_once(self):
     CP = CarInterface.get_non_essential_params(CAR.RIVIAN_R1)
@@ -117,4 +121,29 @@ class TestLongitudinal(unittest.TestCase):
     for pedals, accel in (({}, -0.7), ({"gasPressed": True}, 0.0), ({"brakePressed": True}, 0.0)):
       CS.out = structs.CarState(cruiseState={"enabled": True}, **pedals)
       dat = next(d for a, d, _ in CI.CC.update(cc, structs.CarControlSP(), CS, 0)[1] if a == 0x160)
-      assert round(((dat[2] << 3) | (dat[3] >> 5)) * 0.01 - 10.24, 2) == accel, pedals
+      assert _decode_acm_accel(dat) == accel, pedals
+
+  def test_vdm_feedforward_applies_when_long_active(self):
+    CP = CarInterface.get_non_essential_params(CAR.RIVIAN_R1)
+    CP.openpilotLongitudinalControl = True
+    CI = CarInterface(CP, structs.CarParamsSP())
+    CS, vl = CI.CS, {b: CI.can_parsers[b].vl for b in (Bus.pt, Bus.cam)}
+    CS.acm_lka_hba_cmd, CS.sccm_wheel_touch, CS.vdm_adas_status = vl[Bus.cam]["ACM_lkaHbaCmd"], vl[Bus.pt]["SCCM_WheelTouch"], [vl[Bus.pt]["VDM_AdasSts"]]
+    cmd = 0.15
+    cc = structs.CarControl(enabled=True, longActive=True, actuators={"accel": cmd}).as_reader()
+    CS.out = structs.CarState(cruiseState={"enabled": True}, standstill=False)
+    dat = next(d for a, d, _ in CI.CC.update(cc, structs.CarControlSP(), CS, 0)[1] if a == 0x160)
+    expected = round(cmd + rivian_vdm_feedforward_offset(cmd), 2)
+    assert _decode_acm_accel(dat) == expected
+
+  def test_vdm_feedforward_skipped_at_hard_brake(self):
+    CP = CarInterface.get_non_essential_params(CAR.RIVIAN_R1)
+    CP.openpilotLongitudinalControl = True
+    CI = CarInterface(CP, structs.CarParamsSP())
+    CS, vl = CI.CS, {b: CI.can_parsers[b].vl for b in (Bus.pt, Bus.cam)}
+    CS.acm_lka_hba_cmd, CS.sccm_wheel_touch, CS.vdm_adas_status = vl[Bus.cam]["ACM_lkaHbaCmd"], vl[Bus.pt]["SCCM_WheelTouch"], [vl[Bus.pt]["VDM_AdasSts"]]
+    cmd = -3.5
+    cc = structs.CarControl(enabled=True, longActive=True, actuators={"accel": cmd}).as_reader()
+    CS.out = structs.CarState(cruiseState={"enabled": True}, standstill=False)
+    dat = next(d for a, d, _ in CI.CC.update(cc, structs.CarControlSP(), CS, 0)[1] if a == 0x160)
+    assert _decode_acm_accel(dat) == cmd
