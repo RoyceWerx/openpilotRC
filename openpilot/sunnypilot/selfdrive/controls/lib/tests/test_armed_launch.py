@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import (
   CREEP_ACCEL_MAX,
   CREEP_ACCEL_TARGET,
+  GAP_OPENING_DEBOUNCE_S,
+  GAP_OPENING_M,
   GAS_TAP_MAX_S,
   ArmedLaunch,
   ArmedLaunchState,
@@ -334,3 +336,124 @@ def test_nav_destination_params_throttled_to_1hz():
   assert params.get.call_count == 1
   assert nav_destination_cached() is True
   assert params.get.call_count == 1
+
+
+def test_lead_gap_jitter_does_not_blink_armed():
+  """Single-frame ~0.15 m dRel radar jitter must not disarm/re-arm during a stop.
+
+  Reproduces Route 61 seg 5: 17 launchArmed blinks in 4.7 s from gap-opening
+  false positives while vLead stayed 0.0–0.5 and planner_should_stop stayed True.
+  """
+  al = ArmedLaunch()
+  dt = 0.05
+  d_base = 12.0
+  armed_edges = 0
+  prev_armed = False
+  # 4.7 s stop with occasional single-frame +0.15 m (then snap back) jitter
+  n = int(4.7 / dt)
+  for i in range(n):
+    # Every ~7th frame: one-frame opening blip of exactly GAP_OPENING_M, then recover
+    if i % 7 == 3:
+      d = d_base + GAP_OPENING_M + 0.01
+    else:
+      d = d_base
+    lead = _lead(d=d, v=0.2)  # nearly stopped; below LEAD_PULLING_AWAY_M
+    al.update(
+      _cs(), dt=dt, long_enabled=True, long_override=False,
+      nav_route_active=True, nav_stale=False, lead=lead,
+      planner_should_stop=True, cruise_standstill=False,
+    )
+    # Planner noise: brief positive a_target while still should_stop (the old
+    # single-frame gap-open path would yield here without debounce).
+    a_out, stop_out = al.apply_to_plan(0.3 if (i % 7 == 3) else -0.2, True, lead=lead)
+    if al.armed and not prev_armed:
+      armed_edges += 1
+    prev_armed = al.armed
+    assert stop_out is True or al.state == ArmedLaunchState.ARMED or al.hold_stop or a_out <= 0.3
+
+  assert armed_edges == 1, f"expected 1 arm rising-edge, got {armed_edges} blinks"
+  assert al.state == ArmedLaunchState.ARMED
+  assert al.armed and al.hold_stop
+  assert al._gap_open_s < GAP_OPENING_DEBOUNCE_S
+
+
+def test_sustained_gap_opening_yields_after_debounce():
+  """Genuine multi-frame gap opening still yields once debounce elapses."""
+  al = ArmedLaunch()
+  dt = 0.05
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=10.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed and al.hold_stop
+
+  d = 10.0
+  yielded = False
+  # Grow gap every frame by > GAP_OPENING_M for just over the debounce window.
+  # Keep planner_should_stop=True so we exercise the gap-debounce path (not the
+  # immediate not-genuine-stop disarm), with positive a_target to arm the yield.
+  n = int(GAP_OPENING_DEBOUNCE_S / dt) + 2
+  for i in range(n):
+    d += GAP_OPENING_M + 0.05
+    lead = _lead(d=d, v=0.3)
+    al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+              nav_route_active=True, nav_stale=False, lead=lead,
+              planner_should_stop=True)
+    a_out, stop_out = al.apply_to_plan(0.5, True, lead=lead)
+    if i + 1 < int(GAP_OPENING_DEBOUNCE_S / dt):
+      assert al.armed and al.hold_stop, "must stay armed during debounce window"
+    if al.state == ArmedLaunchState.IDLE and not al.hold_stop:
+      yielded = True
+      assert a_out == 0.5
+      assert stop_out is True  # planner should_stop preserved on yield
+      break
+  assert yielded, "sustained gap opening must yield after debounce"
+
+
+def test_immediate_disarm_brake_park_close_lead_still_zero_delay():
+  """Debounce must not delay hard-invariant disarms."""
+  dt = 0.05
+
+  # Brake
+  al = ArmedLaunch()
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed
+  al.update(_cs(brake=True), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.state == ArmedLaunchState.IDLE
+
+  # Leave Drive (Park)
+  al = ArmedLaunch()
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed
+  al.update(_cs(gear="park"), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.state == ArmedLaunchState.IDLE
+
+  # Close stopped lead < 6 m
+  al = ArmedLaunch()
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=5.0, v=0.0),
+            planner_should_stop=True)
+  assert al.state == ArmedLaunchState.IDLE
+
+  # Genuinely moving-away lead with planner_should_stop=False — immediate
+  al = ArmedLaunch()
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=14.0, v=1.2),
+            planner_should_stop=False)
+  assert al.state == ArmedLaunchState.IDLE
+  assert not al.hold_stop

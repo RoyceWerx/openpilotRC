@@ -47,6 +47,11 @@ CLOSE_LEAD_SPEED_M = 0.5       # lead considered stopped below this
 # Lead considered "pulling away" / traffic flowing again
 LEAD_PULLING_AWAY_M = 0.5      # m/s absolute
 GAP_OPENING_M = 0.15           # m of dRel growth between frames
+# Radar dRel can jitter by ~0.15 m for a single frame while a near-stopped lead
+# sits in Brake Hold. Require sustained gap opening before yielding the hold so
+# launchArmed does not blink; immediate disarm still applies for brake / gear /
+# close lead / stale nav / genuinely moving-away lead (vLead > 0.5).
+GAP_OPENING_DEBOUNCE_S = 0.35
 
 
 class ArmedLaunchState(IntEnum):
@@ -152,6 +157,8 @@ class ArmedLaunch:
     self._prev_cruise_enabled = False
     self._gas_tap_pending = False
     self._prev_d_rel: float | None = None
+    self._gap_open_s = 0.0
+    self._last_dt = 0.05
 
   def reset(self) -> None:
     self.state = ArmedLaunchState.IDLE
@@ -163,33 +170,45 @@ class ArmedLaunch:
     self._gas_pressed_s = 0.0
     self._gas_tap_pending = False
     self._prev_d_rel = None
+    self._gap_open_s = 0.0
     # Keep edge detectors so a held pedal across reset doesn't false-fire
 
   def _disarm(self) -> None:
     self.reset()
 
-  def _gap_opening(self, lead: Any | None) -> bool:
+  def _observe_gap_opening(self, lead: Any | None, dt: float) -> None:
+    """Accumulate consecutive gap-opening time; reset on missing/closing gap."""
     fields = _lead_fields(lead)
     if fields is None:
       self._prev_d_rel = None
-      return False
+      self._gap_open_s = 0.0
+      return
     _, d, _v = fields
     prev = self._prev_d_rel
     self._prev_d_rel = d
     if prev is None:
-      return False
-    return d > prev + GAP_OPENING_M
+      self._gap_open_s = 0.0
+      return
+    if d > prev + GAP_OPENING_M:
+      self._gap_open_s += max(0.0, float(dt))
+    else:
+      self._gap_open_s = 0.0
+
+  def _gap_opening_sustained(self) -> bool:
+    """True only after GAP_OPENING_DEBOUNCE_S of consecutive gap-opening frames."""
+    return self._gap_open_s + 1e-9 >= GAP_OPENING_DEBOUNCE_S
 
   def should_yield_to_traffic(self, lead: Any | None, a_target: float,
                               planner_should_stop: bool) -> bool:
     """True when standstill hold would fight normal stop-and-go.
 
-    Yield when a lead is pulling away, or the gap is opening while the planner
-    already wants positive accel / no longer holding a stop.
+    Yield immediately when a lead is pulling away (vLead > 0.5). Gap-opening
+    yield requires sustained dRel growth for GAP_OPENING_DEBOUNCE_S while the
+    planner already wants positive accel / no longer holding a stop.
     """
     if lead_pulling_away(lead):
       return True
-    if self._gap_opening(lead) and (a_target > 0.0 or not planner_should_stop):
+    if self._gap_opening_sustained() and (a_target > 0.0 or not planner_should_stop):
       return True
     return False
 
@@ -263,6 +282,7 @@ class ArmedLaunch:
              planner_should_stop: bool | None = None,
              cruise_standstill: bool | None = None) -> None:
     """Update arming / launch state. Call at planner rate (~20 Hz)."""
+    self._last_dt = float(dt)
     gear = getattr(CS, "gearShifter", None)
     in_drive = _gear_is_drive(gear)
     in_park = _gear_is_park(gear)
@@ -272,6 +292,9 @@ class ArmedLaunch:
     close_lead = _close_stopped_lead(lead)
     moving_lead = lead_pulling_away(lead)
     gas = bool(getattr(CS, "gasPressed", False))
+    # Advance gap-opening debounce every planner tick so apply_to_plan sees a
+    # sustained timer without double-counting dt in the same frame.
+    self._observe_gap_opening(lead, float(dt))
 
     # Genuine stop hold: planner should_stop OR cruise standstill / Brake Hold.
     # R1S alpha longitudinal: cruiseState.standstill is always False — arming must

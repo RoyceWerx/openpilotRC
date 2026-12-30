@@ -33,6 +33,10 @@ LAST_POSITION_PARAM = "LastGPSPositionFused"  # mapd's fallback position; gps_fu
 LAST_POSITION_MIN_MOVE = 50  # meters moved before the saved position is updated
 LAST_POSITION_PERIOD = 300  # seconds between saves while moving; a stop is saved right away
 STOPPED_SPEED = 1.0  # m/s
+# Auto-pop head NavDestinationWaypoints once ego is within this radius (haversine).
+# Keeps remaining vias across off-route reroutes; empty list removes the Params key.
+WAYPOINT_ARRIVAL_M = 50.0
+_EARTH_RADIUS_M = 6371008.8  # mean Earth radius (matches route.METERS_PER_DEGREE)
 
 
 # Mapbox's lane arrows ("slight right", "sharp left", "uturn"...) as navInstruction's Direction
@@ -148,6 +152,16 @@ def validate_via_waypoint(wp) -> tuple[float, float] | None:
     return None
 
 
+def haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+  """Great-circle distance in meters between two (lon, lat) points."""
+  p1 = math.radians(lat1)
+  p2 = math.radians(lat2)
+  dphi = math.radians(lat2 - lat1)
+  dlmb = math.radians(lon2 - lon1)
+  a = math.sin(dphi * 0.5) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb * 0.5) ** 2
+  return 2.0 * _EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
 def upcoming_maneuvers(route, step_idx, along_geometry, distance_to_maneuver):
   """Build navInstruction.allManeuvers from route steps (absolute remaining distances).
 
@@ -231,6 +245,9 @@ class RouteEngine:
       speed = getattr(gps, 'speed', None)
       self._v_ego_ms = float(speed) if speed is not None else self._v_ego_ms
       self.save_last_position(speed)
+    # Pop already-passed via stops before any reroute so Mapbox never routes
+    # back to a waypoint the R1S has already driven through.
+    self.maybe_pop_passed_waypoints()
     route = self.route
     try:
       self.recompute_route(gps_ok=source is not None)
@@ -240,6 +257,43 @@ class RouteEngine:
     # mapsd dedupes repeats, so a periodic resend is how a restarted mapsd gets the route
     if self.route is not route or self.sm.frame % ROUTE_RESEND_PERIOD == 0:
       self.send_route()
+
+  def maybe_pop_passed_waypoints(self) -> int:
+    """Auto-pop head NavDestinationWaypoints within WAYPOINT_ARRIVAL_M of ego.
+
+    Remaining vias stay in Params across off-route reroutes. When the list is
+    empty the key is removed. Invalid head entries are dropped so a bad via
+    cannot block later stops. Returns the number of entries removed.
+    """
+    if self.last_position is None:
+      return 0
+    via = self.params.get("NavDestinationWaypoints")
+    if not isinstance(via, list) or not via:
+      return 0
+
+    ego_lon, ego_lat = float(self.last_position[0]), float(self.last_position[1])
+    remaining = list(via)
+    popped = 0
+    while remaining:
+      parsed = validate_via_waypoint(remaining[0])
+      if parsed is None:
+        remaining.pop(0)
+        popped += 1
+        continue
+      lon, lat = parsed
+      if haversine_m(ego_lon, ego_lat, lon, lat) <= WAYPOINT_ARRIVAL_M:
+        remaining.pop(0)
+        popped += 1
+        continue
+      break
+
+    if popped == 0:
+      return 0
+    if remaining:
+      self.params.put("NavDestinationWaypoints", remaining)
+    else:
+      self.params.remove("NavDestinationWaypoints")
+    return popped
 
   def _rivian_handoff(self, destination):
     """Fresh Rivian Google Maps handoff matching this destination, or None."""
