@@ -10,7 +10,7 @@ Hard safety rules (never violated):
   * Strictly decel-only: ``min(planned_accel, comfort_ceiling)``
   * Never weaken or delay harder braking once the vehicle becomes leadOne
   * Ignore stationary / oncoming (``v_track = vEgo+vRel < 1.5``), receding
-    (``vRel >= 0``), and clearly laterally diverging tracks
+    (``vRel >= 0``), and laterally stalled / diverging tracks
   * Noise-tolerant EMA convergence (single-frame jitter does not wipe history)
   * Clean reset when not longActive / gas override / stale radar
 """
@@ -35,14 +35,11 @@ CUTIN_V_TRACK_MIN = 1.5  # m/s — same-direction moving traffic only (rejects s
 CUTIN_Y_JITTER = 0.08  # m — tolerate small outward radar noise without wiping history
 CUTIN_OUTWARD_FRAMES = 2  # consecutive clear-outward frames before hard reset
 CUTIN_EMA_ALPHA = 0.35  # EMA on |yRel| for noise-tolerant inward tracking
-CUTIN_INWARD_EPS = 0.01  # m — EMA inward step that grows the persistence timer
-CUTIN_NET_INWARD_MIN = 0.05  # m — require net EMA inward from window start by confirm time
-CUTIN_D_REL_MAX = 80.0  # m — ignore far adjacent clutter
-CUTIN_D_REL_MIN = 4.0  # m — ignore bumper/glitch points
-
-
-def _clamp(x: float, lo: float, hi: float) -> float:
-  return lo if x < lo else (hi if x > hi else x)
+CUTIN_CONFIRM_V_INWARD = 0.25  # m/s — required smoothed inward |y| rate to *arm*
+CUTIN_HOLD_V_INWARD = 0.10  # m/s — required ongoing inward |y| rate once confirmed
+CUTIN_NET_INWARD_MIN = 0.30  # m — net EMA inward over the confirmation window
+CUTIN_D_REL_MAX = 55.0  # m — far adjacent drift is not an imminent cut-in
+CUTIN_D_REL_MIN = 3.0  # m — ignore bumper/glitch points
 
 
 @dataclass
@@ -58,7 +55,8 @@ class _TrackMemory:
   y_abs: float
   y_ema: float
   y0_ema: float
-  converging_s: float
+  converging_s: float  # time spent with confirm-grade inward velocity
+  v_inward: float  # latest -d(|y_ema|)/dt (positive = toward ego)
   outward_streak: int
   last_seen_s: float
 
@@ -115,6 +113,11 @@ class CutInAnticipation:
     self._time_s = 0.0
     self._prev_out: float | None = None
 
+  def set_dt(self, dt: float) -> None:
+    """Keep planner tick and inner comfort ceiling in sync."""
+    self.dt = float(dt)
+    self.ceiling.dt = float(dt)
+
   def reset(self) -> None:
     self.ceiling.reset()
     self.active = False
@@ -132,67 +135,86 @@ class CutInAnticipation:
       self.confirmed_track_id = None
 
   def _update_track(self, v_ego: float, tr: TrackSnapshot) -> bool:
-    """Update EMA persistence for one track. True if confirmed converging cut-in."""
+    """Update EMA persistence for one track. True only while actively converging."""
     y_abs = abs(tr.y_rel)
     v_track = float(v_ego) + float(tr.v_rel)
+    was_confirmed = self.confirmed_track_id == tr.track_id
 
     # Hard rejects every frame (do not accumulate persistence)
     if tr.d_rel < CUTIN_D_REL_MIN or tr.d_rel > CUTIN_D_REL_MAX:
       self._mem.pop(tr.track_id, None)
+      if was_confirmed:
+        self.confirmed_track_id = None
       return False
     # Same-direction moving traffic only — rejects stationary AND oncoming
     if v_track < CUTIN_V_TRACK_MIN:
       self._mem.pop(tr.track_id, None)
+      if was_confirmed:
+        self.confirmed_track_id = None
       return False
     if tr.v_rel >= 0.0:  # not closing longitudinally
       self._mem.pop(tr.track_id, None)
+      if was_confirmed:
+        self.confirmed_track_id = None
       return False
 
     in_entry_band = CUTIN_Y_REL_MIN <= y_abs <= CUTIN_Y_REL_MAX
-    in_hysteresis = (
-      self.confirmed_track_id == tr.track_id and
-      CUTIN_Y_REL_ENTER_LANE <= y_abs <= CUTIN_Y_REL_EXIT
-    )
+    in_hysteresis = was_confirmed and CUTIN_Y_REL_ENTER_LANE <= y_abs <= CUTIN_Y_REL_EXIT
     if not (in_entry_band or in_hysteresis):
       self._mem.pop(tr.track_id, None)
+      if was_confirmed:
+        self.confirmed_track_id = None
       return False
 
     mem = self._mem.get(tr.track_id)
     if mem is None:
       self._mem[tr.track_id] = _TrackMemory(
         y_abs=y_abs, y_ema=y_abs, y0_ema=y_abs,
-        converging_s=0.0, outward_streak=0, last_seen_s=self._time_s,
+        converging_s=0.0, v_inward=0.0, outward_streak=0, last_seen_s=self._time_s,
       )
       return False
 
-    # Noise-tolerant EMA of |yRel|
+    # Noise-tolerant EMA of |yRel| and smoothed inward lateral velocity
     y_ema = CUTIN_EMA_ALPHA * y_abs + (1.0 - CUTIN_EMA_ALPHA) * mem.y_ema
-    dy_ema = mem.y_ema - y_ema  # positive ⇒ EMA moving toward ego
-    dy_raw = mem.y_abs - y_abs  # positive ⇒ raw inward this frame
+    v_inward = (mem.y_ema - y_ema) / self.dt  # positive ⇒ toward ego
+    dy_raw = mem.y_abs - y_abs
     mem.last_seen_s = self._time_s
+    mem.v_inward = v_inward
 
-    if dy_ema >= CUTIN_INWARD_EPS or dy_raw >= CUTIN_Y_JITTER:
-      # Clear inward motion (EMA and/or raw beyond jitter)
+    if v_inward >= CUTIN_CONFIRM_V_INWARD:
+      # Sustained confirm-grade inward motion
       mem.converging_s += self.dt
       mem.outward_streak = 0
-    elif dy_raw <= -CUTIN_Y_JITTER:
-      # Clear outward beyond jitter band — tolerate 1–2 frames, then hard reset
+    elif dy_raw <= -CUTIN_Y_JITTER or v_inward < -CUTIN_HOLD_V_INWARD:
+      # Clear outward beyond jitter / hold threshold
       mem.outward_streak += 1
       if mem.outward_streak >= CUTIN_OUTWARD_FRAMES:
         self._mem.pop(tr.track_id, None)
+        if was_confirmed:
+          self.confirmed_track_id = None
         return False
-      # else: hold converging_s (do not wipe)
+      # else: tolerate brief noise; do not grow converging_s
     else:
-      # Flat / small jitter (< CUTIN_Y_JITTER) — hold timer, don't grow or wipe
+      # Flat / stall / weak inward — do not grow timer
       mem.outward_streak = 0
 
     mem.y_abs = y_abs
     mem.y_ema = y_ema
+    net_inward = mem.y0_ema - mem.y_ema
 
+    if was_confirmed:
+      # Ongoing inward required — stall or reverse drops confirmation immediately
+      if v_inward >= CUTIN_HOLD_V_INWARD:
+        return True
+      self.confirmed_track_id = None
+      return False
+
+    # Arm only with sustained confirm-grade inward + meaningful net travel
     if mem.converging_s + 1e-9 < CUTIN_PERSIST_S:
       return False
-    # Require net inward progress over the window (guards against pure noise)
-    if (mem.y0_ema - mem.y_ema) < CUTIN_NET_INWARD_MIN:
+    if v_inward < CUTIN_CONFIRM_V_INWARD:
+      return False
+    if net_inward < CUTIN_NET_INWARD_MIN:
       return False
     return True
 
@@ -220,7 +242,6 @@ class CutInAnticipation:
 
     snaps = tracks_from_msg(tracks)
     confirmed: list[TrackSnapshot] = []
-    seen_ids = {tr.track_id for tr in snaps}
     for tr in snaps:
       if self._update_track(float(v_ego), tr):
         confirmed.append(tr)
@@ -231,17 +252,11 @@ class CutInAnticipation:
       self.confirmed_track_id = best.track_id
       desire = True
       self.last_reason = f"cutin:{best.track_id}"
-    elif (
-      self.confirmed_track_id is not None
-      and self.confirmed_track_id in seen_ids
-      and self.confirmed_track_id in self._mem
-    ):
-      desire = True
-      self.last_reason = f"hold:{self.confirmed_track_id}"
     else:
-      desire = False
-      if self.confirmed_track_id is not None and self.confirmed_track_id not in seen_ids:
+      # No flat hold without ongoing inward — drop cleanly and release via ceiling
+      if self.confirmed_track_id is not None:
         self.confirmed_track_id = None
+      desire = False
       self.last_reason = "no_cutin"
 
     if desire:

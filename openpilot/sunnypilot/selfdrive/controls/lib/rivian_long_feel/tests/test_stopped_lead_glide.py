@@ -270,3 +270,9 @@ def test_dict_lead_interface_for_replay(glide):
     ))
   assert glide.active
   assert outs[-1] < planned
+
+
+def test_set_dt_propagates_to_comfort_ceiling(glide):
+  glide.set_dt(0.02)
+  assert glide.dt == 0.02
+  assert glide.ceiling.dt == 0.02

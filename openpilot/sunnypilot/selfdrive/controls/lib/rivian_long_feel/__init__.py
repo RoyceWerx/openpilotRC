@@ -26,10 +26,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel.stopped_lead_g
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel.cutin_anticipation import (
   CutInAnticipation,
   CUTIN_ACCEL,
+  CUTIN_D_REL_MAX,
+  CUTIN_D_REL_MIN,
   CUTIN_PERSIST_S,
   CUTIN_Y_REL_MIN,
   CUTIN_Y_REL_MAX,
   CUTIN_V_TRACK_MIN,
+  CUTIN_CONFIRM_V_INWARD,
+  CUTIN_NET_INWARD_MIN,
 )
 
 __all__ = [
@@ -45,8 +49,12 @@ __all__ = [
   "GLIDE_Y_REL_MAX",
   "GLIDE_V_EGO_MIN",
   "CUTIN_ACCEL",
+  "CUTIN_D_REL_MAX",
+  "CUTIN_D_REL_MIN",
   "CUTIN_PERSIST_S",
   "CUTIN_Y_REL_MIN",
   "CUTIN_Y_REL_MAX",
   "CUTIN_V_TRACK_MIN",
+  "CUTIN_CONFIRM_V_INWARD",
+  "CUTIN_NET_INWARD_MIN",
 ]

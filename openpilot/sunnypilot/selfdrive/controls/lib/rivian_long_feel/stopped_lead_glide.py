@@ -92,6 +92,11 @@ class StoppedLeadGlide:
     self.last_reason = "idle"
     self._prev_out: float | None = None
 
+  def set_dt(self, dt: float) -> None:
+    """Keep planner tick and inner comfort ceiling in sync."""
+    self.dt = float(dt)
+    self.ceiling.dt = float(dt)
+
   def reset(self) -> None:
     self.ceiling.reset()
     self.confirm_s = 0.0

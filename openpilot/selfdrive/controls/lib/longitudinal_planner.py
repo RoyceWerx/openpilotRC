@@ -41,11 +41,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
-    # Keep Rivian comfort helpers on the same planner tick (SP init runs before self.dt is set)
+    # Keep Rivian comfort helpers + inner ComfortCeiling on the same planner tick
+    # (SP init runs before self.dt is set)
     if self.stopped_lead_glide is not None:
-      self.stopped_lead_glide.dt = dt
+      self.stopped_lead_glide.set_dt(dt)
     if self.cutin_anticipation is not None:
-      self.cutin_anticipation.dt = dt
+      self.cutin_anticipation.set_dt(dt)
     self.accel_boost = AccelBoost()
     self.set_speed_assist = SetSpeedAssist()
     self.curve_speed = CurveSpeed(dt)
