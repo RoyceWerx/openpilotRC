@@ -177,8 +177,8 @@ class CarControllerParams:
 
   # Upward-only multi-frame zero-crossing rate limit after leaving regen.
   # Relative to prev_accel_out (never a fixed first-frame cap). Never limits decel.
+  # Latch stays armed until out reaches the uncapped target (no early clear at +0.15).
   VDM_ZERO_CROSS_UP_JERK = 2.0  # m/s^3
-  VDM_ZERO_CROSS_CLEAR_ACCEL = 0.15  # m/s^2 — drop latch once past deadband
   VDM_CTRL_DT = 0.01  # s, carcontroller / controlsd rate
 
   def __init__(self, CP):
@@ -225,7 +225,8 @@ def apply_rivian_vdm_accel(accel_cmd: float, *, long_active: bool, standstill_ho
 
     step = CarControllerParams.VDM_ZERO_CROSS_UP_JERK * dt
     out = min(accel, prev_accel_out + step)
-    if out >= accel - 1e-9 or out >= CarControllerParams.VDM_ZERO_CROSS_CLEAR_ACCEL:
+    # Clear only once we have reached the uncapped target (not an intermediate deadband)
+    if out >= accel - 1e-9:
       zc_slewing = False
     return float(np.clip(out, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)), zc_slewing
 

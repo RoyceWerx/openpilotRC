@@ -75,18 +75,17 @@ class LongitudinalPlannerSP:
 
     # Capture vision outputs before update so active→inactive can arm soft-release
     prev_vision_v = self.scc.vision.output_v_target
-    prev_vision_a = self.scc.vision.output_a_target
     prev_vision_active = self.scc.vision.is_active
 
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
 
-    # Arm planner-level SCC-Vision exit soft-release (v ramp + aTarget slew)
+    # Arm planner-level SCC-Vision exit soft-release (v ramp + aTarget slew).
+    # prev_plan_a is seeded from last_plan_a inside observe_vision (not vision a_target).
     exited = prev_vision_active and not self.scc.vision.is_active
     self.scc_vision_exit.observe_vision(
       vision_active=self.scc.vision.is_active,
       vision_v_target=prev_vision_v if exited else self.scc.vision.output_v_target,
-      vision_a_target=prev_vision_a if exited else self.scc.vision.output_a_target,
       v_ego=v_ego,
       v_cruise=v_cruise,
       long_enabled=long_enabled,

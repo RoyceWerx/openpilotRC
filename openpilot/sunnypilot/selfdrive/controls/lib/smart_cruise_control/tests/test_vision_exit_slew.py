@@ -50,22 +50,21 @@ def test_leaving_braking_bypasses_slew(scc_v):
 
 def test_planner_exit_handoff_slews_upward_atarget(exit_rel):
   """SCC-Vision active→inactive: upward cruise-resume aTarget capped at <= 2.0 m/s³."""
+  exit_rel.last_plan_a = 0.5  # previous plan was already near leaving accel
   exit_rel.observe_vision(
-    vision_active=False, vision_v_target=15.0, vision_a_target=0.5,
+    vision_active=False, vision_v_target=15.0,
     v_ego=14.0, v_cruise=30.0, long_enabled=True, long_override=False, arm_release=True,
   )
   assert exit_rel.releasing
   assert exit_rel.a_slewing
+  assert abs(exit_rel.prev_plan_a - 0.5) < 1e-9  # seeded from last_plan_a
 
-  # Inject keeps a constrained v in the min-blend
   inj = exit_rel.inject_release_target(30.0, 14.0)
   assert inj is not None
   v_rel, a_rel = inj
   assert v_rel < 30.0
   assert a_rel > 0.0
 
-  # Abrupt upward plan aTarget (cruise/MPC resume) must be slewed
-  exit_rel.prev_plan_a = 0.5
   a_raw = 1.0  # would be 10 m/s³ at DT_MDL=0.05
   a_out = exit_rel.slew_plan_a_target(a_raw)
   assert (a_out - 0.5) / DT_MDL <= EXIT_RELEASE_JERK_MAX + 1e-6
@@ -83,12 +82,37 @@ def test_planner_exit_handoff_slews_upward_atarget(exit_rel):
   assert abs(prev - a_raw) < 1e-4
 
 
-def test_planner_exit_braking_bypasses_immediately(exit_rel):
+def test_planner_exit_seeds_from_last_plan_a_not_vision_a(exit_rel):
+  """vision_a=+0.50 while prev plan_a=-0.32: exit must slew up, not self-cancel."""
+  # Simulate prior planner ticks while vision was active (plan more negative than vision leaving)
+  exit_rel.last_plan_a = -0.32
+  exit_rel.prev_plan_a = -0.32
+  exit_rel._was_active = True
+
+  # active→inactive: vision leaving accel was +0.50, but plan was -0.32
   exit_rel.observe_vision(
-    vision_active=False, vision_v_target=15.0, vision_a_target=0.5,
+    vision_active=False, vision_v_target=15.0,
     v_ego=14.0, v_cruise=30.0, long_enabled=True, long_override=False, arm_release=True,
   )
-  exit_rel.prev_plan_a = 0.4
+  assert exit_rel.releasing
+  assert exit_rel.a_slewing
+  assert abs(exit_rel.prev_plan_a - (-0.32)) < 1e-9  # NOT +0.50
+
+  # Exit frame: cruise/MPC asks for +0.40 (upward from -0.32)
+  a_out = exit_rel.slew_plan_a_target(0.40)
+  assert exit_rel.a_slewing is True  # must not self-cancel
+  assert exit_rel.releasing is True
+  assert (a_out - (-0.32)) / DT_MDL <= EXIT_RELEASE_JERK_MAX + 1e-6
+  assert a_out < 0.40
+  assert a_out > -0.32
+
+
+def test_planner_exit_braking_bypasses_immediately(exit_rel):
+  exit_rel.last_plan_a = 0.4
+  exit_rel.observe_vision(
+    vision_active=False, vision_v_target=15.0,
+    v_ego=14.0, v_cruise=30.0, long_enabled=True, long_override=False, arm_release=True,
+  )
   a_brake = exit_rel.slew_plan_a_target(-1.2)
   assert a_brake == -1.2
   assert exit_rel.a_slewing is False
@@ -96,13 +120,14 @@ def test_planner_exit_braking_bypasses_immediately(exit_rel):
 
 
 def test_planner_override_cancels_release(exit_rel):
+  exit_rel.last_plan_a = 0.5
   exit_rel.observe_vision(
-    vision_active=False, vision_v_target=15.0, vision_a_target=0.5,
+    vision_active=False, vision_v_target=15.0,
     v_ego=14.0, v_cruise=30.0, long_enabled=True, long_override=False, arm_release=True,
   )
   assert exit_rel.releasing
   exit_rel.observe_vision(
-    vision_active=False, vision_v_target=15.0, vision_a_target=0.5,
+    vision_active=False, vision_v_target=15.0,
     v_ego=14.0, v_cruise=30.0, long_enabled=True, long_override=True, arm_release=False,
   )
   assert exit_rel.releasing is False

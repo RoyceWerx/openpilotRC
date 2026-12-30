@@ -33,6 +33,7 @@ class SccVisionExitRelease:
     self._elapsed_s = 0.0
     self._release_v0 = V_CRUISE_UNSET
     self.prev_plan_a = 0.0
+    self.last_plan_a = 0.0  # actual previous longitudinalPlan.aTarget
 
   def reset(self) -> None:
     self.releasing = False
@@ -41,11 +42,17 @@ class SccVisionExitRelease:
     self._elapsed_s = 0.0
     self._release_v0 = V_CRUISE_UNSET
     self.prev_plan_a = 0.0
+    self.last_plan_a = 0.0
 
-  def observe_vision(self, *, vision_active: bool, vision_v_target: float, vision_a_target: float,
+  def observe_vision(self, *, vision_active: bool, vision_v_target: float,
                      v_ego: float, v_cruise: float, long_enabled: bool, long_override: bool,
                      arm_release: bool = False) -> None:
-    """Call each frame *after* vision.update(). Pass arm_release=True on active→inactive."""
+    """Call each frame *after* vision.update(). Pass arm_release=True on active→inactive.
+
+    Seeds prev_plan_a from last_plan_a (actual previous longitudinalPlan.aTarget), never from
+    vision_controller.a_target — seeding from vision (+0.5) while plan was negative caused
+    immediate self-cancel on the exit frame (Dec 29: 0/51594 frames changed).
+    """
     if long_override or not long_enabled:
       self.releasing = False
       self.a_slewing = False
@@ -61,7 +68,8 @@ class SccVisionExitRelease:
       else:
         base = v_ego
       self._release_v0 = float(max(min(base, v_cruise), v_ego, MIN_V))
-      self.prev_plan_a = float(vision_a_target)
+      # Seed from actual plan aTarget, not vision leaving accel
+      self.prev_plan_a = float(self.last_plan_a)
 
     self._was_active = vision_active
 
@@ -90,30 +98,38 @@ class SccVisionExitRelease:
     """Upward-only jerk limit on final longitudinalPlan.aTarget during/after SCC-V exit.
 
     CRITICAL: any downward / braking command passes through immediately and cancels.
+    Always updates last_plan_a so the next active→inactive edge seeds correctly.
     """
     if long_override:
       self.releasing = False
       self.a_slewing = False
-      self.prev_plan_a = float(a_raw)
-      return float(a_raw)
+      a_out = float(a_raw)
+      self.prev_plan_a = a_out
+      self.last_plan_a = a_out
+      return a_out
 
     if self.releasing:
       self.a_slewing = True
 
     if not self.a_slewing:
-      self.prev_plan_a = float(a_raw)
-      return float(a_raw)
+      a_out = float(a_raw)
+      self.prev_plan_a = a_out
+      self.last_plan_a = a_out
+      return a_out
 
     if a_raw < self.prev_plan_a - 1e-9:
       # Downward / braking / lead-car decel: zero delay
       self.releasing = False
       self.a_slewing = False
-      self.prev_plan_a = float(a_raw)
-      return float(a_raw)
+      a_out = float(a_raw)
+      self.prev_plan_a = a_out
+      self.last_plan_a = a_out
+      return a_out
 
     max_a = self.prev_plan_a + EXIT_RELEASE_JERK_MAX * DT_MDL
     a_out = float(min(a_raw, max_a))
     if abs(a_out - a_raw) < 1e-4:
       self.a_slewing = False  # converged to uncapped request
     self.prev_plan_a = a_out
+    self.last_plan_a = a_out
     return a_out

@@ -133,7 +133,38 @@ class TestRivianVdmFeedforward(unittest.TestCase):
     assert abs(outs[0] - (-0.1922 + step)) < 1e-9
     assert outs[0] < 0.0  # still negative after first tick from -0.1922
     assert len(outs) > 2  # multi-frame, not 1-frame snap
-    assert abs(outs[-1] - target) < 1e-6 or outs[-1] >= CarControllerParams.VDM_ZERO_CROSS_CLEAR_ACCEL - 1e-6
+    assert abs(outs[-1] - target) < 1e-6
+
+  def test_zero_cross_slews_past_015_all_the_way_to_target(self):
+    """-0.19 → +0.29 must keep latch past +0.15 and reach target with no jump."""
+    dt = CarControllerParams.VDM_CTRL_DT
+    rate = CarControllerParams.VDM_ZERO_CROSS_UP_JERK
+    step = rate * dt
+    prev = -0.19
+    desired_cmd = 0.17  # + FF ≈ 0.12 → target ≈ 0.29
+    target = desired_cmd + rivian_vdm_feedforward_offset(desired_cmd)
+    assert target >= 0.28  # above the old 0.15 early-clear trap
+    zc = False
+    crossed_015 = False
+    while True:
+      out, zc = apply_rivian_vdm_accel(
+        desired_cmd, long_active=True, standstill_hold=False,
+        gas_pressed=False, brake_pressed=False, prev_accel_out=prev, zc_slewing=zc, dt=dt,
+      )
+      assert out <= prev + step + 1e-9
+      assert (out - prev) / dt <= rate + 1e-6
+      if prev < 0.15 <= out:
+        crossed_015 = True
+        # Latch must still be active at/just past +0.15 if target is higher
+        if out < target - 1e-6:
+          assert zc is True, "must not early-clear at +0.15 while target is higher"
+      prev = out
+      if abs(out - target) < 1e-6:
+        break
+      assert zc is True  # stay armed until target reached
+    assert crossed_015
+    assert abs(prev - target) < 1e-6
+    assert zc is False
 
   def test_zero_cross_braking_clears_latch_immediately(self):
     """Any downward braking mid-slew clears latch and passes through with zero delay."""
