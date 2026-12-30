@@ -16,6 +16,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.follow_buffer import FollowBuffer
+from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel import CutInAnticipation, StoppedLeadGlide
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.scc_vision_exit import SccVisionExitRelease
 from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import ArmedLaunch
@@ -70,6 +71,10 @@ class LongitudinalPlannerSP:
     self._nav_dest_checked_at = 0.0
     # Soft-release when SCC-Vision hands longitudinalPlan back to cruise/MPC
     self.scc_vision_exit = SccVisionExitRelease()
+    # Rivian everyday long feel (regen-first glide + adjacent cut-in). None on other brands.
+    rivian_long = CP.brand == "rivian" and CP.openpilotLongitudinalControl
+    self.stopped_lead_glide = StoppedLeadGlide(dt=getattr(self, "dt", 0.05)) if rivian_long else None
+    self.cutin_anticipation = CutInAnticipation(dt=getattr(self, "dt", 0.05)) if rivian_long else None
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -211,6 +216,50 @@ class LongitudinalPlannerSP:
   def apply_scc_vision_exit_slew(self, a_target: float, *, long_override: bool = False) -> float:
     """Upward-only slew of final longitudinalPlan.aTarget during SCC-Vision exit handoff."""
     return self.scc_vision_exit.slew_plan_a_target(a_target, long_override=long_override)
+
+  def apply_rivian_long_feel(self, a_target: float, sm: messaging.SubMaster) -> float:
+    """Decel-only Rivian comfort overlays (stopped-lead glide + cut-in anticipation).
+
+    Applied after cruise/MPC/e2e min-blend and before SCC-Vision exit slew so any
+    downward glide/cut-in cancels upward exit slewing immediately. Never raises accel.
+    """
+    if self.stopped_lead_glide is None or self.cutin_anticipation is None:
+      return float(a_target)
+
+    CS = sm['carState']
+    gas_pressed = bool(CS.gasPressed)
+    long_override = bool(sm['carControl'].cruiseControl.override)
+    long_active = bool(sm['carControl'].longActive)
+    # Both alive and valid — valid alone misses a stopped/stale radar publisher
+    radar_state_ok = bool(sm.alive.get('radarState', False) and sm.valid.get('radarState', False))
+
+    tracks = None
+    radar_tracks_ok = False
+    if 'radarTracks' in sm.data:
+      radar_tracks_ok = bool(sm.alive.get('radarTracks', False) and sm.valid.get('radarTracks', False))
+      if radar_tracks_ok:
+        tracks = sm['radarTracks'].points
+
+    a = self.stopped_lead_glide.update(
+      a_target,
+      v_ego=float(CS.vEgo),
+      lead=sm['radarState'].leadOne,
+      gas_pressed=gas_pressed,
+      long_override=long_override,
+      radar_valid=radar_state_ok,
+      long_active=long_active,
+    )
+    a = self.cutin_anticipation.update(
+      a,
+      v_ego=float(CS.vEgo),
+      tracks=tracks,
+      gas_pressed=gas_pressed,
+      long_override=long_override,
+      # Missing radarTracks subscription → treat as not-ok so cut-in stays idle (safe)
+      radar_valid=radar_state_ok and radar_tracks_ok,
+      long_active=long_active,
+    )
+    return float(a)
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
