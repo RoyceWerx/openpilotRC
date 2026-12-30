@@ -61,6 +61,44 @@ def test_arms_in_drive_standstill_with_route():
   assert al.creep_accel == 0.0
 
 
+def test_arms_when_planner_should_stop_even_if_cruise_standstill_false():
+  """R1S alpha longitudinal: cruiseState.standstill is always False.
+
+  Arming must key off planner_should_stop (the planner's own should_stop boolean).
+  """
+  al = ArmedLaunch()
+  # cruise standstill False (R1S reality) + planner holding stop → must arm
+  al.update(
+    _cs(standstill=True, cruise_enabled=True),
+    dt=0.05, long_enabled=True, long_override=False,
+    nav_route_active=True, nav_stale=False,
+    planner_should_stop=True, cruise_standstill=False,
+  )
+  assert al.state == ArmedLaunchState.ARMED
+  assert al.armed and al.hold_stop
+
+  # Same conditions but planner not requesting stop → do not arm
+  al = ArmedLaunch()
+  al.update(
+    _cs(standstill=True),
+    dt=0.05, long_enabled=True, long_override=False,
+    nav_route_active=True, nav_stale=False,
+    planner_should_stop=False, cruise_standstill=False,
+  )
+  assert al.state == ArmedLaunchState.IDLE
+  assert not al.hold_stop
+
+  # PCM path: cruise standstill alone still arms when planner_should_stop is False
+  al = ArmedLaunch()
+  al.update(
+    _cs(standstill=True),
+    dt=0.05, long_enabled=True, long_override=False,
+    nav_route_active=True, nav_stale=False,
+    planner_should_stop=False, cruise_standstill=True,
+  )
+  assert al.state == ArmedLaunchState.ARMED
+
+
 def test_destination_alone_does_not_auto_launch():
   """Arming is not launching — no creep until explicit go-ahead."""
   al = ArmedLaunch()

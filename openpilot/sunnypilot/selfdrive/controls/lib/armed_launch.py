@@ -273,8 +273,9 @@ class ArmedLaunch:
     moving_lead = lead_pulling_away(lead)
     gas = bool(getattr(CS, "gasPressed", False))
 
-    # Optional planner/cruise hold hints — when provided, only arm a genuine stop hold
-    # (planner already stopping, or cruise standstill / Brake Hold). Missing → allow.
+    # Genuine stop hold: planner should_stop OR cruise standstill / Brake Hold.
+    # R1S alpha longitudinal: cruiseState.standstill is always False — arming must
+    # key off planner_should_stop. Either hint alone is enough when provided.
     genuine_stop = True
     if planner_should_stop is not None or cruise_standstill is not None:
       genuine_stop = bool(planner_should_stop) or bool(cruise_standstill)

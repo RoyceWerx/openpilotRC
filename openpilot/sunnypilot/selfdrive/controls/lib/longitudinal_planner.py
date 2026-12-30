@@ -61,6 +61,9 @@ class LongitudinalPlannerSP:
     self.follow_buffer = FollowBuffer()
     self._armed_launch_hold = False
     self._armed_launch_lead = None
+    # Stashed in update_targets; ArmedLaunch.update runs in apply_armed_launch with
+    # this frame's planner should_stop (R1S alpha long: cruiseState.standstill is always False).
+    self._armed_launch_ctx: dict | None = None
     self._params = Params()
     # Throttle Params disk reads — never hit NavDestination at 20 Hz
     self._nav_dest_cached = False
@@ -89,7 +92,25 @@ class LongitudinalPlannerSP:
     return bool(self._nav_dest_cached)
 
   def apply_armed_launch(self, a_target: float, should_stop: bool) -> tuple[float, bool]:
-    """Apply Level-2 armed-launch hold / capped creep to planner outputs."""
+    """Apply Level-2 armed-launch hold / capped creep to planner outputs.
+
+    Runs ArmedLaunch.update here (not in update_targets) so we can pass this
+    frame's planner should_stop. On R1S alpha longitudinal, cruiseState.standstill
+    is always False — arming must key off planner_should_stop.
+    """
+    ctx = self._armed_launch_ctx
+    if ctx is not None:
+      self.armed_launch.update(
+        ctx["CS"],
+        dt=ctx["dt"],
+        long_enabled=ctx["long_enabled"],
+        long_override=ctx["long_override"],
+        nav_route_active=ctx["nav_route_active"],
+        nav_stale=ctx["nav_stale"],
+        lead=ctx["lead"],
+        planner_should_stop=bool(should_stop),
+        cruise_standstill=ctx["cruise_standstill"],
+      )
     a_out, stop_out = self.armed_launch.apply_to_plan(
       a_target, should_stop, lead=self._armed_launch_lead,
     )
@@ -143,12 +164,18 @@ class LongitudinalPlannerSP:
     self._armed_launch_lead = lead
     cruise = getattr(CS, "cruiseState", None)
     cruise_standstill = bool(getattr(cruise, "standstill", False)) if cruise is not None else False
-    self.armed_launch.update(
-      CS, dt=DT_MDL, long_enabled=long_enabled, long_override=long_override,
-      nav_route_active=nav_route_active and not nav_stale, nav_stale=nav_stale, lead=lead,
-      cruise_standstill=cruise_standstill,
-    )
-    self._armed_launch_hold = bool(self.armed_launch.hold_stop)
+    # Defer ArmedLaunch.update to apply_armed_launch so planner_should_stop is this frame's value.
+    # Still pass cruise_standstill (PCM cars) alongside planner_should_stop (R1S alpha long).
+    self._armed_launch_ctx = {
+      "CS": CS,
+      "dt": DT_MDL,
+      "long_enabled": long_enabled,
+      "long_override": long_override,
+      "nav_route_active": bool(nav_route_active and not nav_stale),
+      "nav_stale": nav_stale,
+      "lead": lead,
+      "cruise_standstill": cruise_standstill,
+    }
 
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
