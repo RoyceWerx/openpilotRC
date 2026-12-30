@@ -22,8 +22,8 @@ from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation import rivian_route_match as rivian_rm
 from openpilot.selfdrive.navigation.navd import (
   POLYLINE_REROUTE_HOLD, REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine,
-  banner_lanes, intersection_lanes, lane_direction, set_banner, upcoming_maneuvers,
-  validate_via_waypoint,
+  WAYPOINT_ARRIVAL_M, banner_lanes, haversine_m, intersection_lanes, lane_direction,
+  set_banner, upcoming_maneuvers, validate_via_waypoint,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
@@ -100,6 +100,7 @@ def route_engine(sm, pm, values, rivian_route_file=''):
   params = MagicMock()
   params.get.side_effect = values.get
   params.remove.side_effect = lambda key: values.pop(key, None)
+  params.put.side_effect = lambda key, value, block=True: values.__setitem__(key, value)
   with patch('openpilot.selfdrive.navigation.navd.Api') as api:
     api.return_value.get_token.return_value = 'test-token'
     # Empty rivian_route_file disables handoff reads (no leftover /dev/shm file)
@@ -632,6 +633,64 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
     engine.nav_destination = (0.002, 0.0)
     engine.recompute_route(gps_ok=True)
     self.assertNotIn("NavDestinationWaypoints", self.values)
+
+  def test_passed_waypoint_auto_pop_within_arrival_radius(self):
+    """Head via within ~50 m is popped; remaining vias persist across reroute."""
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    # Place ego ~30 m east of first via (well inside 50 m), second via ~200 m ahead
+    via1 = [0.0003, 0.0]   # ~33 m east of origin
+    via2 = [0.0020, 0.0]   # ~222 m east
+    self.values["NavDestinationWaypoints"] = [via1, via2]
+    engine.last_position, engine.last_bearing = (0.0, 0.0), 90
+
+    d_via1 = haversine_m(0.0, 0.0, via1[0], via1[1])
+    d_via2 = haversine_m(0.0, 0.0, via2[0], via2[1])
+    self.assertLess(d_via1, WAYPOINT_ARRIVAL_M)
+    self.assertGreater(d_via2, WAYPOINT_ARRIVAL_M)
+
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
+    self.assertEqual(n, 1)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via2])
+
+    # Far from remaining via → no further pop; list persists for reroute
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
+    self.assertEqual(n, 0)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via2])
+
+    # Reroute still includes the remaining via
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[0, 0], [0.002, 0], [0.003, 0]]}, "distance": 300, "duration": 30,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=response) as get:
+      engine.calculate_route((0.003, 0.0))
+    url = get.call_args.args[0]
+    self.assertEqual(url.count(";"), 2)  # origin + remaining via + dest
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via2])
+
+    # Arrive at last via → list empties and Params key is removed
+    engine.last_position = (via2[0], via2[1])
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
+    self.assertEqual(n, 1)
+    self.assertNotIn("NavDestinationWaypoints", self.values)
+
+  def test_waypoint_outside_arrival_radius_not_popped(self):
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    # ~111 m east — outside 50 m arrival radius
+    via = [0.001, 0.0]
+    self.values["NavDestinationWaypoints"] = [via]
+    engine.last_position = (0.0, 0.0)
+    self.assertGreater(haversine_m(0.0, 0.0, via[0], via[1]), WAYPOINT_ARRIVAL_M)
+    self.assertEqual(engine.maybe_pop_passed_waypoints(gps_ok=True), 0)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via])
+
+  def test_stale_gps_never_pops_waypoint(self):
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    via = [0.0002, 0.0]
+    self.values["NavDestinationWaypoints"] = [via]
+    engine.last_position = (0.0, 0.0)
+    self.assertEqual(engine.maybe_pop_passed_waypoints(gps_ok=False), 0)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via])
 
   def test_missing_or_mismatched_handoff_uses_mapbox(self):
     engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
