@@ -193,15 +193,24 @@ def rivian_vdm_feedforward_offset(accel_cmd: float) -> float:
 def apply_rivian_vdm_accel(accel_cmd: float, *, long_active: bool, standstill_hold: bool,
                            gas_pressed: bool, brake_pressed: bool,
                            prev_accel_out: float, zc_slewing: bool = False,
-                           dt: float = CarControllerParams.VDM_CTRL_DT) -> tuple[float, bool]:
+                           dt: float = CarControllerParams.VDM_CTRL_DT,
+                           adaptive_delta: float = 0.0) -> tuple[float, bool]:
   """Apply Rivian VDM feedforward + latched upward-only regen→accel zero-crossing slew.
 
   Returns (accel_out, zc_slewing_out).
+
+  ``adaptive_delta`` is an optional residual-adapted offset from
+  ``vdm_regen_adapt.VdmRegenAdapt`` (default 0.0 preserves PR #16 behavior
+  exactly). It is added around the nominal FF table:
+
+    accel = accel_cmd + rivian_vdm_feedforward_offset(accel_cmd) + adaptive_delta
 
   Safety invariants:
   - Feedforward offset is 0 when not longActive, standstill/stopping hold, or pedal pressed
     (base accel_cmd still passes through; callers zero the whole request on pedal/disable).
   - Offset tapers to 0 for accel_cmd <= -2.0 (hard braking never weakened).
+  - Adaptive delta is expected to already be hard-brake-tapered by VdmRegenAdapt;
+    when FF is disabled, adaptive_delta is ignored (zero effect).
   - Result is always clipped to [ACCEL_MIN, ACCEL_MAX].
   - Zero-crossing latch arms on regen→accel, slews relative to prev_accel_out for multiple
     frames, and clears immediately on any downward/braking request or loss of longActive.
@@ -212,7 +221,7 @@ def apply_rivian_vdm_accel(accel_cmd: float, *, long_active: bool, standstill_ho
   if not enable_ff:
     return float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)), False
 
-  accel = float(accel_cmd + rivian_vdm_feedforward_offset(accel_cmd))
+  accel = float(accel_cmd + rivian_vdm_feedforward_offset(accel_cmd) + float(adaptive_delta))
 
   # Arm latch on upward regen→accel zero crossing
   if prev_accel_out < 0.0 and accel > 0.0:
