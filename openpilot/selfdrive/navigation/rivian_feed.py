@@ -35,6 +35,9 @@ SESSION_FILE = os.path.join(RIVIAN_DIR, "session.json")
 STATUS_FILE = os.path.join(RIVIAN_DIR, "status.json")
 # Rivian Google Maps polyline handoff for navd (RAM-only; see rivian_route_match.py)
 NAV_ROUTE_FILE = os.environ.get("RIVIAN_NAV_ROUTE_FILE", "/dev/shm/rivian_nav_route.json")
+# Keep in sync with rivian_route_match.DEST_MATCH_M — used when carrying routeSource
+# across same-destination handoff refreshes (stdlib-only; no openpilot import).
+HANDOFF_DEST_MATCH_M = 75.0
 
 GRAPHQL_GATEWAY = "https://rivian.com/api/gql/gateway/graphql"
 GRAPHQL_WEBSOCKET = "wss://api.rivian.com/gql-consumer-subscriptions/graphql"
@@ -438,6 +441,45 @@ class TripTracker:
     return Target(stop["type"], lat, lon, label, index, n, self.trip_id)
 
 
+def _handoff_metres(a_lat: float, a_lon: float, b_lat: float, b_lon: float) -> float:
+  dlat = (b_lat - a_lat) * 111320.0
+  dlon = (b_lon - a_lon) * 111320.0 * math.cos(math.radians((a_lat + b_lat) / 2))
+  return math.hypot(dlat, dlon)
+
+
+def carry_forward_route_source(existing: dict[str, Any] | None, *,
+                               destination: dict[str, float],
+                               trip_id: str | None,
+                               match_m: float = HANDOFF_DEST_MATCH_M) -> str | None:
+  """Return existing non-empty routeSource when dest+tripId still match, else None.
+
+  navd stamps routeSource onto the handoff; rivian_bridge refreshes must not
+  clobber it (that flickered HUD routeSource between "" and rivian_google_maps).
+  """
+  if not isinstance(existing, dict):
+    return None
+  src = existing.get("routeSource")
+  if not isinstance(src, str) or not src.strip():
+    return None
+  if (existing.get("tripId") or None) != (trip_id or None):
+    return None
+  old_dest = existing.get("destination")
+  if not isinstance(old_dest, dict):
+    return None
+  try:
+    old_lat = float(old_dest["latitude"])
+    old_lon = float(old_dest["longitude"])
+    new_lat = float(destination["latitude"])
+    new_lon = float(destination["longitude"])
+  except (KeyError, TypeError, ValueError):
+    return None
+  if not all(math.isfinite(v) for v in (old_lat, old_lon, new_lat, new_lon)):
+    return None
+  if _handoff_metres(old_lat, old_lon, new_lat, new_lon) > match_m:
+    return None
+  return src.strip()
+
+
 class DestinationWriter:
   """Applies targets to openpilot's NavDestination param (what athena's setNavDestination
   and webrtcd's navDestination also write). `params` needs get/put/remove.
@@ -480,18 +522,33 @@ class DestinationWriter:
     except OSError:
       pass
 
+  def _read_existing_handoff(self) -> dict[str, Any] | None:
+    try:
+      with open(self.route_file) as f:
+        data = json.load(f)
+    except (OSError, ValueError):
+      return None
+    return data if isinstance(data, dict) else None
+
   def _write_handoff(self, target: Target, polyline: str) -> None:
-    payload = {
+    destination = {"latitude": target.latitude, "longitude": target.longitude}
+    payload: dict[str, Any] = {
       "v": 1,
       "polyline": polyline,
       "hash": self._polyline_hash(polyline),
-      "destination": {"latitude": target.latitude, "longitude": target.longitude},
+      "destination": destination,
       "tripId": target.trip_id,
       "stopIndex": int(target.index),
       "stopCount": int(target.count),
       "updated_at": self._now(),
       "source": "rivian_bridge",
     }
+    # Preserve navd's routeSource stamp across same-destination / same-trip refreshes
+    carried = carry_forward_route_source(
+      self._read_existing_handoff(), destination=destination, trip_id=target.trip_id,
+    )
+    if carried is not None:
+      payload["routeSource"] = carried
     parent = os.path.dirname(self.route_file)
     if parent:
       os.makedirs(parent, exist_ok=True)

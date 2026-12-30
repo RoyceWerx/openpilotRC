@@ -466,24 +466,13 @@ class NavGuidedDesire:
       else:
         self._reset_pre_action()
 
-    # --- Roundabouts / rotaries (late window — don't cut the island) ---
+    # --- Roundabouts / rotaries: slowdown-only (never inject turn desire) ---
+    # Mapbox roundabout/rotary/roundabout-turn banners previously armed
+    # turnLeft/turnRight here, which cut the raised center-island curb on the R1S.
+    # NavGuidedSlowdown still decelerates to ~12–15 mph; desire stays none.
     elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
-      d_min, d_max = desire_distance_window(
-        maneuver.kind, geom, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M,
-      )
-      # Entry ("roundabout"/"rotary") waits even closer than "exit roundabout"
-      mtype = (maneuver.maneuver_type or "").strip().lower()
-      if mtype in ("roundabout", "rotary"):
-        d_max = min(d_max, 40.0)
-      in_window = self._window_with_hysteresis(distance, d_min, d_max)
-      speed_ok = self._turn_speed_ok(CS.vEgo, roundabout=True)
-      blindspot = (blindspot_left if maneuver.side == NavManeuverSide.LEFT else blindspot_right)
-      edge = (left_edge if maneuver.side == NavManeuverSide.LEFT else right_edge)
-      if in_window and speed_ok and not blindspot and not edge:
-        if auto_mode or confirmed:
-          self._fire_turn_desire(maneuver.side, auto_mode, confirmed, _auto_may_fire)
-      else:
-        self._reset_pre_action()
+      self.turn_direction = TurnDirection.none
+      self._reset_pre_action()
 
     # --- Highway exit / fork lane changes ---
     elif maneuver.kind == NavManeuverKind.EXIT:

@@ -21,7 +21,15 @@ import numpy as np
 from openpilot.common.constants import CV
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters, nearest_segment
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import NavManeuverKind
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
+  NavManeuverKind,
+  NavManeuverSide,
+  _side_from_modifier,
+)
+
+# Compass turn_angle from analyze_route_geometry is +right / -left. Reject a
+# TURN sample whose signed angle clearly disagrees with the banner side.
+GEOMETRY_SIDE_MISMATCH_DEG = 25.0
 
 # Minimum samples around the maneuver for a usable geometry fit
 MIN_ROUTE_POINTS = 4
@@ -97,7 +105,7 @@ CHAIN_CURVATURE_LOOKAHEAD_M = 120.0
 class RouteGeometry:
   """Geometry of the upcoming maneuver from navRoute, or a soft fallback."""
   valid: bool
-  turn_angle_deg: float      # signed: + = left, - = right (nav/math convention for heading change)
+  turn_angle_deg: float      # signed compass delta: + = right, - = left (atan2 east/north)
   abs_turn_angle_deg: float
   curvature: float           # 1/m, unsigned peak near the maneuver
   exit_bearing_delta_rad: float  # expected heading change through the turn (unsigned rad)
@@ -406,8 +414,11 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
   subsequent 20 Hz calls reuse ENU / bearings / curvatures. Ego is projected
   into the cached ENU frame with a local-window segment search (full scan on
   cache build / reset / large jump) — no per-frame lat/lon re-projection.
+
+  For TURN maneuvers, a clear LEFT/RIGHT banner that disagrees with the signed
+  polyline angle beyond GEOMETRY_SIDE_MISMATCH_DEG returns empty so callers
+  fall back instead of braking for the wrong curve.
   """
-  del maneuver_modifier  # reserved for future bias; side comes from the maneuver
   empty = RouteGeometry(False, 0.0, 0.0, 0.0, 0.0, False, 0.0)
   if route_coords is None or ego_lon is None or ego_lat is None:
     return empty
@@ -465,6 +476,7 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
 
   bearing_in = _bearing_deg(behind, at)
   bearing_out = _bearing_deg(at, ahead)
+  # Compass bearings (CW from north): positive turn_angle = right, negative = left
   turn_angle = _angle_diff_deg(bearing_out, bearing_in)
 
   if kappa < 1e-6:
@@ -480,6 +492,15 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
 
   if abs(turn_angle) < 8.0 and kappa < 0.005:
     return empty
+
+  # Direction-mismatched polyline: LEFT banner on a clear right bend (or vice
+  # versa) → empty so slowdown falls back instead of using the wrong curve.
+  if kind == NavManeuverKind.TURN:
+    side = _side_from_modifier(maneuver_modifier or "")
+    if side == NavManeuverSide.LEFT and turn_angle > GEOMETRY_SIDE_MISMATCH_DEG:
+      return empty
+    if side == NavManeuverSide.RIGHT and turn_angle < -GEOMETRY_SIDE_MISMATCH_DEG:
+      return empty
 
   return RouteGeometry(
     valid=True,
