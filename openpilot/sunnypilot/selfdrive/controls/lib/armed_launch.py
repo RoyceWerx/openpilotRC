@@ -12,6 +12,10 @@ Hard safety rules (never loosen):
     tuned for the R1S's measured ~0.43 s low-speed longitudinal delay
   - Preserve full braking authority and instant driver override; disarm on
     brake, leave Drive, stale nav, or a close stopped lead
+  - While armed at standstill, a brief gas tap that also sets long_override
+    (R1S: gasPressed ≈ cruiseControl.override) must still launch — only a
+    sustained gas hold (> GAS_TAP_MAX_S) counts as override abort
+  - Never fight normal stop-and-go: yield when a lead is pulling away
   - Do NOT touch carcontroller EPS/ACM limits
 
 Designed as a pure helper so unit tests / rlog.zst offline replay can drive it
@@ -34,10 +38,15 @@ CREEP_ACCEL_TARGET = 0.8       # m/s^2 comfort target
 CREEP_RAMP_S = max(0.8, 2.0 * R1S_LOW_SPEED_DELAY_S)
 
 STANDSTILL_SPEED_M = 0.3       # match drive_helpers.should_stop / longcontrol
-GAS_TAP_MAX_S = 0.45           # brief tap window; longer hold = override, not launch
+# Brief pedal tap window. R1S sets cruiseControl.override on virtually every
+# gasPressed frame — ignore that override while the tap is still brief.
+GAS_TAP_MAX_S = 0.6
 LAUNCH_DONE_SPEED_M = 1.0      # leave launching once rolling
 CLOSE_LEAD_M = 6.0             # disarm if a stopped lead is this close
 CLOSE_LEAD_SPEED_M = 0.5       # lead considered stopped below this
+# Lead considered "pulling away" / traffic flowing again
+LEAD_PULLING_AWAY_M = 0.5      # m/s absolute
+GAP_OPENING_M = 0.15           # m of dRel growth between frames
 
 
 class ArmedLaunchState(IntEnum):
@@ -87,24 +96,44 @@ def _button_is_resume(btn: Any) -> bool:
   return False
 
 
-def _close_stopped_lead(lead: Any | None) -> bool:
+def _lead_fields(lead: Any | None) -> tuple[bool, float, float] | None:
+  """Return (status, dRel, vLead_abs) or None if lead unusable."""
   if lead is None:
-    return False
+    return None
   try:
     status = getattr(lead, "status", True)
     if status is False:
-      return False
+      return None
+    # Some feeds use .present instead of .status
+    present = getattr(lead, "present", None)
+    if present is False:
+      return None
     d = float(getattr(lead, "dRel", 1e9))
     v_abs = getattr(lead, "vLead", None)
     if v_abs is None:
       v_abs = getattr(lead, "vLeadK", None)
     if v_abs is None:
-      # Fall back to relative speed alone when absolute is unavailable
       v_abs = getattr(lead, "vRel", 1e9)
-    v = float(v_abs)
-    return d < CLOSE_LEAD_M and abs(v) < CLOSE_LEAD_SPEED_M
+    return True, d, float(v_abs)
   except (TypeError, ValueError):
+    return None
+
+
+def _close_stopped_lead(lead: Any | None) -> bool:
+  fields = _lead_fields(lead)
+  if fields is None:
     return False
+  _, d, v = fields
+  return d < CLOSE_LEAD_M and abs(v) < CLOSE_LEAD_SPEED_M
+
+
+def lead_pulling_away(lead: Any | None) -> bool:
+  """True when a lead is present and moving forward enough for stop-and-go flow."""
+  fields = _lead_fields(lead)
+  if fields is None:
+    return False
+  _, _d, v = fields
+  return v > LEAD_PULLING_AWAY_M
 
 
 class ArmedLaunch:
@@ -122,6 +151,7 @@ class ArmedLaunch:
     self._prev_resume = False
     self._prev_cruise_enabled = False
     self._gas_tap_pending = False
+    self._prev_d_rel: float | None = None
 
   def reset(self) -> None:
     self.state = ArmedLaunchState.IDLE
@@ -132,10 +162,57 @@ class ArmedLaunch:
     self._ramp_elapsed_s = 0.0
     self._gas_pressed_s = 0.0
     self._gas_tap_pending = False
+    self._prev_d_rel = None
     # Keep edge detectors so a held pedal across reset doesn't false-fire
 
   def _disarm(self) -> None:
     self.reset()
+
+  def _gap_opening(self, lead: Any | None) -> bool:
+    fields = _lead_fields(lead)
+    if fields is None:
+      self._prev_d_rel = None
+      return False
+    _, d, _v = fields
+    prev = self._prev_d_rel
+    self._prev_d_rel = d
+    if prev is None:
+      return False
+    return d > prev + GAP_OPENING_M
+
+  def should_yield_to_traffic(self, lead: Any | None, a_target: float,
+                              planner_should_stop: bool) -> bool:
+    """True when standstill hold would fight normal stop-and-go.
+
+    Yield when a lead is pulling away, or the gap is opening while the planner
+    already wants positive accel / no longer holding a stop.
+    """
+    if lead_pulling_away(lead):
+      return True
+    if self._gap_opening(lead) and (a_target > 0.0 or not planner_should_stop):
+      return True
+    return False
+
+  def apply_to_plan(self, a_target: float, should_stop: bool,
+                    lead: Any | None = None) -> tuple[float, bool]:
+    """Apply hold / capped creep to planner outputs (Level-2 safe).
+
+    - Hold: force stop / non-positive accel unless yielding to stop-and-go traffic
+    - Launching: only clear shouldStop when a_target >= 0; braking disarms launch
+    """
+    if self.hold_stop:
+      if self.should_yield_to_traffic(lead, a_target, should_stop):
+        self.reset()
+        return float(a_target), bool(should_stop)
+      return float(min(a_target, 0.0)), True
+    if self.launching:
+      if a_target < 0.0:
+        # Preserve 100% braking/stopping authority
+        self.reset()
+        return float(a_target), bool(should_stop)
+      creep = float(min(CREEP_ACCEL_MAX, self.creep_accel))
+      return float(min(max(a_target, creep), CREEP_ACCEL_MAX)), False
+    return float(a_target), bool(should_stop)
 
   def _go_ahead(self, CS: Any, dt: float) -> bool:
     """Detect stalk Resume rising edge or a brief gas tap."""
@@ -182,7 +259,9 @@ class ArmedLaunch:
     return bool(resume_edge or engage_edge or gas_tap)
 
   def update(self, CS: Any, *, dt: float, long_enabled: bool, long_override: bool,
-             nav_route_active: bool, nav_stale: bool, lead: Any | None = None) -> None:
+             nav_route_active: bool, nav_stale: bool, lead: Any | None = None,
+             planner_should_stop: bool | None = None,
+             cruise_standstill: bool | None = None) -> None:
     """Update arming / launch state. Call at planner rate (~20 Hz)."""
     gear = getattr(CS, "gearShifter", None)
     in_drive = _gear_is_drive(gear)
@@ -191,13 +270,28 @@ class ArmedLaunch:
     standstill = bool(getattr(CS, "standstill", False)) or abs(v_ego) < STANDSTILL_SPEED_M
     brake = bool(getattr(CS, "brakePressed", False))
     close_lead = _close_stopped_lead(lead)
+    moving_lead = lead_pulling_away(lead)
+    gas = bool(getattr(CS, "gasPressed", False))
 
-    # Hard abort conditions — apply in every state
+    # Optional planner/cruise hold hints — when provided, only arm a genuine stop hold
+    # (planner already stopping, or cruise standstill / Brake Hold). Missing → allow.
+    genuine_stop = True
+    if planner_should_stop is not None or cruise_standstill is not None:
+      genuine_stop = bool(planner_should_stop) or bool(cruise_standstill)
+
+    # While ARMED at standstill, ignore long_override caused by gasPressed / brief tap
+    # (R1S: gasPressed sets cruiseControl.override on ~99.9% of engaged gas frames).
+    gas_override_exempt = (
+      self.state == ArmedLaunchState.ARMED
+      and standstill
+      and (gas or self._gas_tap_pending)
+    )
+    override_abort = bool(long_override) and not gas_override_exempt
     abort = (
       in_park  # NEVER launch / stay armed in Park
       or not in_drive
       or brake
-      or long_override
+      or override_abort
       or not long_enabled
       or nav_stale
       or not nav_route_active
@@ -209,9 +303,11 @@ class ArmedLaunch:
       self.launching = False
       self.hold_stop = False
       self.creep_accel = 0.0
-      # Arm only when stopped in Drive with a live route — never on destination alone
+      # Arm only when stopped in Drive with a live route — never on destination alone.
+      # Skip arming when a lead is already pulling away (normal stop-and-go).
       if (long_enabled and not long_override and in_drive and not in_park
-          and standstill and nav_route_active and not nav_stale and not brake and not close_lead):
+          and standstill and nav_route_active and not nav_stale and not brake
+          and not close_lead and not moving_lead and genuine_stop):
         self.state = ArmedLaunchState.ARMED
         self.armed = True
         self.hold_stop = True
@@ -225,6 +321,12 @@ class ArmedLaunch:
       return
 
     if self.state == ArmedLaunchState.ARMED:
+      # Yield to stop-and-go traffic instead of fighting a pulling-away lead
+      if moving_lead or (not genuine_stop and _lead_fields(lead) is not None):
+        self._disarm()
+        self._go_ahead(CS, dt)
+        return
+
       self.armed = True
       self.launching = False
       self.hold_stop = True
@@ -234,7 +336,13 @@ class ArmedLaunch:
         self._disarm()
         self._go_ahead(CS, dt)
         return
-      if self._go_ahead(CS, dt):
+
+      go = self._go_ahead(CS, dt)
+      # Sustained gas (> tap window) while armed → disarm as override (not a launch)
+      if gas and not self._gas_tap_pending and self._gas_pressed_s > GAS_TAP_MAX_S:
+        self._disarm()
+        return
+      if go:
         self.state = ArmedLaunchState.LAUNCHING
         self.armed = False
         self.launching = True

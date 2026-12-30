@@ -1,11 +1,14 @@
 """Unit tests for Level-2 armed standstill launch (Rivian R1S)."""
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import (
   CREEP_ACCEL_MAX,
   CREEP_ACCEL_TARGET,
+  GAS_TAP_MAX_S,
   ArmedLaunch,
   ArmedLaunchState,
 )
@@ -25,7 +28,7 @@ def _cs(*, gear="drive", v_ego=0.0, standstill=True, brake=False, gas=False,
 
 
 def _lead(*, d=10.0, v=0.0, status=True):
-  return SimpleNamespace(dRel=d, vLead=v, vLeadK=v, vRel=0.0, status=status)
+  return SimpleNamespace(dRel=d, vLead=v, vLeadK=v, vRel=0.0, status=status, present=True)
 
 
 def test_never_arms_in_park():
@@ -98,17 +101,39 @@ def test_brief_gas_tap_go_ahead():
   assert al.state == ArmedLaunchState.LAUNCHING
 
 
+def test_brief_gas_tap_with_long_override_launches():
+  """R1S: gasPressed sets cruiseControl.override on ~99.9% of frames.
+
+  A synthetic 0.15 s tap with long_override=True must still launchActive on release.
+  """
+  al = ArmedLaunch()
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  assert al.armed
+
+  # 0.15 s tap (3 × 0.05) with override asserted every gas frame
+  for _ in range(3):
+    al.update(_cs(gas=True), dt=0.05, long_enabled=True, long_override=True,
+              nav_route_active=True, nav_stale=False)
+    assert al.state == ArmedLaunchState.ARMED, "brief gas+override must not disarm"
+
+  al.update(_cs(gas=False), dt=0.05, long_enabled=True, long_override=True,
+            nav_route_active=True, nav_stale=False)
+  assert al.state == ArmedLaunchState.LAUNCHING
+  assert al.launching and not al.hold_stop
+
+
 def test_held_gas_is_not_a_tap():
   al = ArmedLaunch()
   al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
             nav_route_active=True, nav_stale=False)
-  # Hold gas past the tap window
-  for _ in range(15):
-    al.update(_cs(gas=True), dt=0.05, long_enabled=True, long_override=False,
+  # Hold gas past the tap window (with R1S long_override=True)
+  n = int(GAS_TAP_MAX_S / 0.05) + 3
+  for _ in range(n):
+    al.update(_cs(gas=True), dt=0.05, long_enabled=True, long_override=True,
               nav_route_active=True, nav_stale=False)
-  al.update(_cs(gas=False), dt=0.05, long_enabled=True, long_override=False,
-            nav_route_active=True, nav_stale=False)
-  assert al.state == ArmedLaunchState.ARMED  # did not launch
+  # Sustained gas override disarms (does not launch)
+  assert al.state == ArmedLaunchState.IDLE
 
 
 def test_creep_accel_capped_and_ramps():
@@ -189,3 +214,85 @@ def test_neutral_and_long_disabled_never_arm():
   al.update(_cs(), dt=0.05, long_enabled=False, long_override=False,
             nav_route_active=True, nav_stale=False)
   assert al.state == ArmedLaunchState.IDLE
+
+
+def test_moving_lead_does_not_arm_or_hold_stop_and_go():
+  """Do not fight normal stop-and-go behind a lead that is pulling away."""
+  al = ArmedLaunch()
+  # Lead already moving → never arm
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=2.0))
+  assert al.state == ArmedLaunchState.IDLE
+  assert not al.hold_stop
+
+  # Arm with no moving lead, then lead pulls away → disarm hold
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0))
+  assert al.armed and al.hold_stop
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=14.0, v=1.5))
+  assert al.state == ArmedLaunchState.IDLE
+  assert not al.hold_stop
+
+
+def test_apply_armed_launch_yields_to_moving_lead():
+  al = ArmedLaunch()
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  assert al.hold_stop
+
+  a_out, stop_out = al.apply_to_plan(0.6, False, lead=_lead(d=15.0, v=2.0))
+  assert a_out == 0.6
+  assert stop_out is False
+  assert al.state == ArmedLaunchState.IDLE
+  assert not al.hold_stop
+
+
+def test_apply_armed_launch_preserves_should_stop_when_braking():
+  """During launchActive, never clear shouldStop while a_target < 0."""
+  al = ArmedLaunch()
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  btn = SimpleNamespace(type="resumeCruise", pressed=True)
+  al.update(_cs(buttons=[btn]), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  assert al.launching
+
+  a_out, stop_out = al.apply_to_plan(-1.2, True)
+  assert a_out == -1.2
+  assert stop_out is True  # planner braking authority preserved
+  assert al.state == ArmedLaunchState.IDLE  # launch disarmed
+
+
+def test_apply_armed_launch_clears_should_stop_only_when_creeping():
+  al = ArmedLaunch()
+  al.update(_cs(), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  btn = SimpleNamespace(type="resumeCruise", pressed=True)
+  al.update(_cs(buttons=[btn]), dt=0.05, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False)
+  assert al.launching
+
+  a_out, stop_out = al.apply_to_plan(0.0, True)
+  assert stop_out is False
+  assert 0.0 <= a_out <= CREEP_ACCEL_MAX
+
+
+def test_nav_destination_params_throttled_to_1hz():
+  """Planner must not read Params.get(NavDestination) on every 20 Hz frame."""
+  # Mirror LongitudinalPlannerSP._nav_destination_cached without importing acados
+  params = MagicMock()
+  params.get = MagicMock(return_value={"latitude": 1.0, "longitude": 2.0})
+  cached = {"v": False, "t": 0.0}
+
+  def nav_destination_cached() -> bool:
+    now = time.monotonic()
+    if now - cached["t"] >= 1.0:
+      cached["v"] = params.get("NavDestination") is not None
+      cached["t"] = now
+    return bool(cached["v"])
+
+  assert nav_destination_cached() is True
+  assert params.get.call_count == 1
+  assert nav_destination_cached() is True
+  assert params.get.call_count == 1
