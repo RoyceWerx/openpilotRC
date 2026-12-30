@@ -42,6 +42,7 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import nav_instruction_from_sm
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import parse_nav_maneuver
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -507,9 +508,19 @@ def main(demo=False):
           nav_geom = DH.nav_guided.geometry_from_sm(sm, dist, m.kind, m.maneuver_modifier)
       live_pose = sm['deviceMotion'] if sm.seen.get('deviceMotion', False) else None
       live_pose_recv = float(sm.recv_time.get('deviceMotion', 0.0) or 0.0) or None
+      gps_bearing = gps_bearing_acc = None
+      gps_svc = latest_gps_source(sm)
+      if gps_svc is not None:
+        try:
+          gps = sm[gps_svc]
+          gps_bearing = float(gps.bearingDeg)
+          gps_bearing_acc = float(getattr(gps, "bearingAccuracyDeg", 0.0) or 0.0)
+        except Exception:
+          gps_bearing = gps_bearing_acc = None
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 nav_instruction=nav_msg, nav_fresh=nav_fresh, nav_recv_time=nav_recv,
-                nav_geometry=nav_geom, live_pose=live_pose, live_pose_recv_time=live_pose_recv)
+                nav_geometry=nav_geom, live_pose=live_pose, live_pose_recv_time=live_pose_recv,
+                gps_bearing_deg=gps_bearing, gps_bearing_acc_deg=gps_bearing_acc)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

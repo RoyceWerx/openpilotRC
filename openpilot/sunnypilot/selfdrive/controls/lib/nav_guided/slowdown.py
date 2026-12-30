@@ -31,11 +31,17 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import Dead
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   A_LAT_COMFORT,
   CHAIN_CURVATURE_LOOKAHEAD_M,
+  DEFAULT_STEER_RATIO,
+  DEFAULT_WHEELBASE_M,
+  EXIT_SPEED_MIN,
+  ROUNDABOUT_SPEED_MIN,
   RoutePolylineCache,
   TURN_SPEED_MIN,
+  apply_rack_headroom,
   fallback_geometry,
   is_slight_gentle_curve,
   peak_curvature_lookahead,
+  peak_curvature_rate_from_xy,
   resolve_geometry_from_sm,
   target_speed_from_geometry,
 )
@@ -140,6 +146,47 @@ def _shaped_decel(a_needed: float, distance: float, start_distance: float) -> fl
   # that keeps the integral on track without a last-second dump.
   gain = max(gain, 0.35)
   return max(a_needed * gain, TARGET_ACCEL_MIN)
+
+
+def _vehicle_geometry_params(sm) -> tuple[float, float]:
+  """Optional vehicleParameters.steerRatio override; wheelbase stays R1 default.
+
+  Fail-safe: missing/invalid → DEFAULT_WHEELBASE_M / DEFAULT_STEER_RATIO.
+  """
+  wheelbase = DEFAULT_WHEELBASE_M
+  steer_ratio = DEFAULT_STEER_RATIO
+  try:
+    if sm is not None and sm.seen.get("vehicleParameters", False):
+      vp = sm["vehicleParameters"]
+      sr = float(getattr(vp, "steerRatio", 0.0) or 0.0)
+      if math.isfinite(sr) and 5.0 <= sr <= 30.0:
+        steer_ratio = sr
+  except Exception:
+    pass
+  return wheelbase, steer_ratio
+
+
+def _model_v2_curvature_rate(sm) -> float:
+  """Peak |dκ/ds| from live modelV2 path in [4 m, 30 m], or 0.0 if unusable."""
+  try:
+    if sm is None:
+      return 0.0
+    # modelV2 is the plannerd poll — prefer seen when present, else try read
+    seen = sm.seen.get("modelV2", True) if hasattr(sm, "seen") else True
+    if not seen:
+      return 0.0
+    pos = sm["modelV2"].position
+    return peak_curvature_rate_from_xy(pos.x, pos.y)
+  except Exception:
+    return 0.0
+
+
+def _kind_speed_floor(kind: NavManeuverKind) -> float:
+  if kind == NavManeuverKind.EXIT:
+    return EXIT_SPEED_MIN
+  if kind == NavManeuverKind.ROUNDABOUT:
+    return ROUNDABOUT_SPEED_MIN
+  return TURN_SPEED_MIN
 
 
 def compute_nav_slowdown_target(v_ego: float, a_ego: float, distance: float,
@@ -574,7 +621,20 @@ class NavGuidedSlowdown:
     self.geometry_turn_angle_deg = geom.abs_turn_angle_deg
     self.geometry_from_route = geom.from_route
 
-    v_maneuver = target_speed_from_geometry(maneuver.kind, geom, maneuver.maneuver_modifier)
+    wheelbase, steer_ratio = _vehicle_geometry_params(sm)
+    v_maneuver = target_speed_from_geometry(
+      maneuver.kind, geom, maneuver.maneuver_modifier,
+      wheelbase=wheelbase, steer_ratio=steer_ratio,
+    )
+
+    # Live modelV2 path rack-headroom (x∈[4,30] m): only trims further on a
+    # real curvature reversal during an active maneuver; invalid/empty → no-op.
+    dk_model = _model_v2_curvature_rate(sm)
+    if dk_model > 0.0:
+      v_maneuver = apply_rack_headroom(
+        v_maneuver, dk_model, v_floor=_kind_speed_floor(maneuver.kind),
+        wheelbase=wheelbase, steer_ratio=steer_ratio,
+      )
 
     # Off-ramp → immediate turn/roundabout: hold the tighter of the two so we
     # never accelerate back toward cruise between apexes.

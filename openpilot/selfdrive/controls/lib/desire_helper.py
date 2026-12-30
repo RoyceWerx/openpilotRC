@@ -40,9 +40,28 @@ TURN_COOLDOWN = 5.                              # s
 
 # Live IMU yaw (deviceMotion / livePose): keep EXIT_BEARING_* accurate on tight
 # low-speed turns and wet pavement where tire slip skews kinematic steer integration.
-# Fall back to kinematic whenever pose is missing, stale, or invalid.
+# Fall back to kinematic / GPS whenever pose is missing, stale, or invalid.
 LIVE_POSE_STALE_S = 0.5
 LIVE_POSE_YAW_MAX = 2.5  # rad/s sanity clamp (~143 deg/s)
+# Complementary GPS bearing anchor for TurnHeadingTracker (between 1–5 Hz fixes).
+GPS_BEARING_MIN_SPEED = 2.0          # m/s — below this GPS bearing is noisy
+GPS_BEARING_MAX_ACC_DEG = 15.0       # good bearingAccuracyDeg upper bound
+GPS_HEADING_BLEND = 0.25             # gentle pull toward fresh GPS when IMU is integrating
+TURN_HEADING_DT_MAX = 0.25           # s — clamp integration dt
+
+
+def _wrap_pi(a: float) -> float:
+  """Wrap radians to (-π, π]."""
+  return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def compass_bearing_to_left_heading(bearing_deg: float) -> float:
+  """Compass bearing (CW from north, deg) → left-positive heading (CCW from north, rad).
+
+  Device/IMU yaw_rate.z is +left (right-hand, z-up). Compass bearing increases
+  on a right turn, so the left-positive heading is the negation.
+  """
+  return _wrap_pi(-math.radians(float(bearing_deg)))
 
 
 def live_pose_yaw_rate(live_pose, *, now: float | None = None,
@@ -98,6 +117,128 @@ def kinematic_yaw_rate(v_ego: float, steering_angle_deg: float) -> float:
   """Bicycle-model yaw rate (rad/s, + = left) for R1S 3.45 m wheelbase."""
   return v_ego * math.tan(math.radians(steering_angle_deg) / TURN_HEADING_STEER_RATIO) / TURN_HEADING_WHEELBASE
 
+
+class TurnHeadingTracker:
+  """20 Hz yaw-rate fusion into cumulative turn_heading with GPS bearing anchor.
+
+  Primary: integrate livePose / deviceMotion yaw_rate (+left) between 1–5 Hz GPS
+  fixes so exit-bearing completion stays accurate on slow 90° turns. Secondary:
+  gently correct gyro drift against fresh GPS bearing when v_ego ≥ 2 m/s and
+  bearingAccuracyDeg is good. Fail-safe: missing/stale/invalid livePose → GPS
+  deltas (or kinematic yaw) with zero errors.
+  """
+
+  def __init__(self):
+    self.turn_heading = 0.0  # rad turned toward the signalled side
+    self._abs_heading = None  # left-positive absolute heading (rad), or None
+    self._heading0 = None     # absolute heading at turn start
+    self._last_gps_bearing_deg = None
+    self._last_t = None
+    self._active = False
+
+  def reset(self) -> None:
+    self.turn_heading = 0.0
+    self._abs_heading = None
+    self._heading0 = None
+    self._last_gps_bearing_deg = None
+    self._last_t = None
+    self._active = False
+
+  def seed(self, turn_heading_rad: float, turn_sign: float) -> None:
+    """Resume from an existing cumulative turn_heading (tests / mid-turn)."""
+    th = max(0.0, float(turn_heading_rad))
+    self._active = True
+    self.turn_heading = th
+    self._heading0 = 0.0
+    # Reconstruct absolute heading so further integration stays continuous
+    self._abs_heading = float(turn_sign) * th
+    self._last_gps_bearing_deg = None
+
+  @staticmethod
+  def _gps_ok(gps_bearing_deg, gps_bearing_acc_deg, v_ego: float) -> bool:
+    if gps_bearing_deg is None or not math.isfinite(float(gps_bearing_deg)):
+      return False
+    if v_ego < GPS_BEARING_MIN_SPEED:
+      return False
+    if gps_bearing_acc_deg is None:
+      return False
+    try:
+      acc = float(gps_bearing_acc_deg)
+    except (TypeError, ValueError):
+      return False
+    return math.isfinite(acc) and 0.0 < acc <= GPS_BEARING_MAX_ACC_DEG
+
+  def update(self, *, turn_sign: float, dt: float,
+             yaw_rate: float | None = None,
+             gps_bearing_deg: float | None = None,
+             gps_bearing_acc_deg: float | None = None,
+             v_ego: float = 0.0,
+             now: float | None = None) -> float:
+    """Advance turn_heading. `turn_sign`: +1 left, −1 right. Returns turn_heading."""
+    if not self._active:
+      self._active = True
+      self.turn_heading = 0.0
+      self._heading0 = None
+      self._abs_heading = None
+      self._last_gps_bearing_deg = None
+
+    dt_clamped = float(dt) if math.isfinite(dt) else DT_MDL
+    if not (0.0 < dt_clamped <= TURN_HEADING_DT_MAX):
+      dt_clamped = DT_MDL
+
+    gps_ok = self._gps_ok(gps_bearing_deg, gps_bearing_acc_deg, v_ego)
+    gps_heading = compass_bearing_to_left_heading(gps_bearing_deg) if gps_ok else None
+    bearing_changed = False
+    if gps_ok and gps_bearing_deg is not None:
+      bearing = float(gps_bearing_deg)
+      if self._last_gps_bearing_deg is None:
+        bearing_changed = True
+      else:
+        bearing_changed = abs(_wrap_pi(math.radians(bearing - self._last_gps_bearing_deg))) > 1e-4
+
+    # 20 Hz yaw integration (IMU or kinematic caller-supplied rate)
+    if yaw_rate is not None and math.isfinite(yaw_rate):
+      if self._abs_heading is None:
+        # Prefer GPS seed when the first sample arrives with a fix
+        if gps_heading is not None:
+          self._abs_heading = gps_heading
+          self._heading0 = gps_heading
+          self._last_gps_bearing_deg = float(gps_bearing_deg)
+        else:
+          self._abs_heading = 0.0
+          self._heading0 = 0.0
+      self._abs_heading = _wrap_pi(self._abs_heading + float(yaw_rate) * dt_clamped)
+      if self._heading0 is None:
+        self._heading0 = self._abs_heading
+
+    # GPS complementary anchor when a fresh fix arrives.
+    # With live IMU/kinematic yaw: gentle blend corrects slow gyro bias.
+    # With no usable yaw (livePose down + zero steer): snap to GPS (legacy path).
+    if gps_ok and gps_heading is not None and bearing_changed:
+      bearing = float(gps_bearing_deg)
+      using_yaw = yaw_rate is not None and math.isfinite(yaw_rate) and abs(float(yaw_rate)) > 1e-4
+      if self._abs_heading is None or self._heading0 is None:
+        self._abs_heading = gps_heading
+        self._heading0 = gps_heading
+      elif using_yaw:
+        err = _wrap_pi(gps_heading - self._abs_heading)
+        self._abs_heading = _wrap_pi(self._abs_heading + GPS_HEADING_BLEND * err)
+      else:
+        # 100% GPS-only fail-safe — no false stall when IMU is gone
+        self._abs_heading = gps_heading
+        if self._heading0 is None:
+          self._heading0 = gps_heading
+      self._last_gps_bearing_deg = bearing
+    elif gps_ok and gps_heading is not None and self._last_gps_bearing_deg is None:
+      self._last_gps_bearing_deg = float(gps_bearing_deg)
+
+    if self._abs_heading is not None and self._heading0 is not None:
+      delta = turn_sign * _wrap_pi(self._abs_heading - self._heading0)
+      self.turn_heading = max(0.0, float(delta))
+
+    self._last_t = now
+    return self.turn_heading
+
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
   TurnDirection.turnLeft: log.Desire.turnLeft,
@@ -124,6 +265,7 @@ class DesireHelper:
     self.turn_cooldown = 0.0  # s left in which a new blinker gets no turn desire
     self.turn_suppressed = False  # this blinker episode came on during the cooldown
     self.prev_turn_signalled = False
+    self._turn_heading_tracker = TurnHeadingTracker()
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -132,7 +274,9 @@ class DesireHelper:
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              nav_instruction=None, nav_fresh: bool = False, nav_recv_time: float | None = None,
              nav_geometry=None, live_pose=None, live_pose_recv_time: float | None = None,
-             live_pose_now: float | None = None):
+             live_pose_now: float | None = None,
+             gps_bearing_deg: float | None = None,
+             gps_bearing_acc_deg: float | None = None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -262,15 +406,31 @@ class DesireHelper:
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1
       turn_sign = 1. if self.lane_turn_direction == TurnDirection.turnLeft else -1.  # steering angle + = left
-      # Prefer live IMU yaw when valid/fresh; fall back to kinematic steer integration
+      # Prefer live IMU yaw when valid/fresh; fall back to kinematic steer integration.
+      # TurnHeadingTracker also gently anchors against GPS bearing when available.
       imu_yaw = live_pose_yaw_rate(
         live_pose, now=live_pose_now, recv_time=live_pose_recv_time,
       )
       if imu_yaw is not None:
         yaw_rate = imu_yaw
       else:
+        # No livePose: kinematic fills the yaw slot; tracker still accepts GPS
+        # deltas so a frozen GPS bearing doesn't stall exit-bearing completion
+        # when IMU returns (and GPS-only still advances between good fixes).
         yaw_rate = kinematic_yaw_rate(v_ego, carstate.steeringAngleDeg)
-      self.turn_heading += turn_sign * yaw_rate * DT_MDL
+      # Honor externally advanced turn_heading (tests / mid-turn resume) so a
+      # manually latched EXIT_BEARING_* seed isn't overwritten by the tracker.
+      if self.turn_heading > self._turn_heading_tracker.turn_heading + 1e-3:
+        self._turn_heading_tracker.seed(self.turn_heading, turn_sign)
+      self.turn_heading = self._turn_heading_tracker.update(
+        turn_sign=turn_sign,
+        dt=DT_MDL,
+        yaw_rate=yaw_rate,
+        gps_bearing_deg=gps_bearing_deg,
+        gps_bearing_acc_deg=gps_bearing_acc_deg,
+        v_ego=v_ego,
+        now=live_pose_now,
+      )
       if self.turn_heading > TURN_STARTED_HEADING or abs(carstate.steeringAngleDeg) > TURN_STARTED_ANGLE:
         self.turn_started = True
       # Geometry exit-bearing: latch started once we've swept most of the planned turn angle
@@ -289,6 +449,7 @@ class DesireHelper:
       self.turn_frames = 0
       self.turn_started = False
       self.turn_heading = 0.0
+      self._turn_heading_tracker.reset()
       self.desire = log.Desire.none
       if self.lane_change_state == LaneChangeState.laneChangeStarting:
         if self.lane_change_direction == LaneChangeDirection.left:

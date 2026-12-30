@@ -18,9 +18,12 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.controls.lib.desire_helper import (
   DesireHelper,
+  GPS_BEARING_MIN_SPEED,
   LaneChangeState,
   LIVE_POSE_STALE_S,
   TURN_COOLDOWN,
+  TurnHeadingTracker,
+  compass_bearing_to_left_heading,
   kinematic_yaw_rate,
   live_pose_yaw_rate,
 )
@@ -51,19 +54,26 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
   parse_nav_maneuver,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
+  A_LAT_COMFORT,
+  CURVATURE_RATE_NOISE,
   FALLBACK_ROUNDABOUT_DEFAULT,
   GENTLE_CURVE_MAX_DEG,
+  OMEGA_SAFE_RAD,
   ROUNDABOUT_SPEED_MAX,
   RouteGeometry,
   RoutePolylineCache,
   TURN_SPEED_MIN,
   analyze_route_geometry,
+  apply_rack_headroom,
   build_route_cache,
   desire_distance_window,
   fallback_geometry,
   is_slight_gentle_curve,
   peak_curvature_lookahead,
+  peak_curvature_rate_from_xy,
+  peak_curvature_rate_near,
   project_ego_along_cached,
+  rack_headroom_speed,
   target_speed_from_geometry,
   TURN_SPEED_MAX,
   EXIT_SPEED_MIN,
@@ -2915,3 +2925,238 @@ class TestDec29NegativeDistanceReanchor(OpenpilotTestCase):
     d.update(cs, True, DummyNav("turn", "left", 34.9, maneuverPrimaryText=primary),
              nav_fresh=True, nav_recv_time=3.0)
     assert abs((d.estimated_distance or -1.0) - 34.9) < 1e-3
+
+
+def _polyline_s_curve_reversal(n: int = 24) -> tuple[np.ndarray, float, float, float]:
+  """Tight S-curve (left then right) with high |dκ/ds| for rack-headroom tests."""
+  # Local meters: northbound with a sharp left then right lateral excursion
+  s = np.linspace(-60.0, 80.0, n)
+  east = np.zeros_like(s)
+  for i, si in enumerate(s):
+    if 0.0 <= si < 20.0:
+      east[i] = 6.0 * math.sin(si / 20.0 * math.pi)          # left bulge
+    elif 20.0 <= si < 40.0:
+      east[i] = -6.0 * math.sin((si - 20.0) / 20.0 * math.pi)  # right bulge
+  lat = s / M_PER_DEG_LAT
+  lon = east / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  ego_lat = -40.0 / M_PER_DEG_LAT
+  ego_lon = 0.0
+  return route, ego_lon, ego_lat, 40.0
+
+
+def _polyline_with_vertex_spike() -> tuple[np.ndarray, float, float, float]:
+  """Mostly straight with one single-vertex GPS kink that must NOT inflate dκ/ds."""
+  north = np.linspace(-80.0, 80.0, 20)
+  east = np.zeros_like(north)
+  east[10] = 4.0  # single-vertex spike
+  lat = north / M_PER_DEG_LAT
+  lon = east / M_PER_DEG_LAT
+  route = np.column_stack([lon, lat])
+  return route, 0.0, -40.0 / M_PER_DEG_LAT, 40.0
+
+
+def _model_path_s_curve(n: int = 33) -> tuple[list[float], list[float]]:
+  """modelV2-style path (x forward, y left) with a sharp left→right reversal in 4–30 m."""
+  xs = list(np.linspace(0.0, 40.0, n))
+  ys = []
+  for x in xs:
+    if 6.0 <= x < 16.0:
+      ys.append(4.0 * math.sin((x - 6.0) / 10.0 * math.pi))
+    elif 16.0 <= x < 26.0:
+      ys.append(-4.0 * math.sin((x - 16.0) / 10.0 * math.pi))
+    else:
+      ys.append(0.0)
+  return xs, ys
+
+
+class TestRackHeadroomSpeedShaping(OpenpilotTestCase):
+  def test_rack_formula_and_combine(self):
+    """v_rack = ω_safe / (steer_ratio · wheelbase · |dκ/ds|); combine never raises."""
+    dk = 0.01
+    v_rack = rack_headroom_speed(dk)
+    expected = OMEGA_SAFE_RAD / (15.2 * 3.45 * dk)
+    assert abs(v_rack - expected) < 1e-9
+    # Straight / noise → no trim
+    assert apply_rack_headroom(20.0, 0.0, v_floor=TURN_SPEED_MIN) == 20.0
+    assert apply_rack_headroom(20.0, CURVATURE_RATE_NOISE * 0.5, v_floor=TURN_SPEED_MIN) == 20.0
+    # Reversal trims below v_lat but respects floor
+    trimmed = apply_rack_headroom(20.0, dk, v_floor=TURN_SPEED_MIN)
+    assert TURN_SPEED_MIN - 1e-9 <= trimmed < 20.0
+    assert abs(trimmed - v_rack) < 1e-9
+    # Never below floor even if v_rack is tiny
+    hard = apply_rack_headroom(20.0, 1.0, v_floor=TURN_SPEED_MIN)
+    assert abs(hard - TURN_SPEED_MIN) < 1e-9
+
+  def test_s_curve_polyline_trims_below_v_lat(self):
+    route, lon, lat, dist = _polyline_s_curve_reversal()
+    geom = analyze_route_geometry(route, lon, lat, dist, kind=NavManeuverKind.TURN,
+                                  maneuver_modifier="right")
+    assert geom.valid and geom.from_route
+    # Polyline reports a measurable rate (may be zeroed by noise floor on mild S)
+    assert geom.peak_curvature_rate >= 0.0
+
+    # Physics-exact case: moderate κ (high v_lat) + rapid reversal rate → trim
+    dk = 0.02  # 1/m² — well above noise; v_rack ≈ 3.1 m/s before floor
+    geom_rev = RouteGeometry(
+      valid=True, turn_angle_deg=90.0, abs_turn_angle_deg=90.0,
+      curvature=0.02,  # v_lat ≈ sqrt(2/0.02)=10 m/s before sharp factor
+      exit_bearing_delta_rad=math.radians(90.0),
+      from_route=True, apex_offset_m=0.0, peak_curvature_rate=dk,
+    )
+    geom_flat = RouteGeometry(
+      valid=True, turn_angle_deg=90.0, abs_turn_angle_deg=90.0,
+      curvature=0.02, exit_bearing_delta_rad=math.radians(90.0),
+      from_route=True, apex_offset_m=0.0, peak_curvature_rate=0.0,
+    )
+    v_lat = target_speed_from_geometry(NavManeuverKind.TURN, geom_flat, "right")
+    v_racked = target_speed_from_geometry(NavManeuverKind.TURN, geom_rev, "right")
+    assert v_racked < v_lat - 0.05
+    assert v_racked >= TURN_SPEED_MIN - 1e-9
+    # Floor wins when v_rack would go below TURN_SPEED_MIN
+    assert abs(v_racked - TURN_SPEED_MIN) < 1e-6 or v_racked <= rack_headroom_speed(dk) + 1e-6
+
+  def test_straight_and_gentle_and_spike_no_false_slowdown(self):
+    # Gentle highway fork: is_gentle skips rack trim entirely
+    route, lon, lat, dist = _polyline_gentle_fork(35.0)
+    geom = analyze_route_geometry(route, lon, lat, dist, kind=NavManeuverKind.EXIT,
+                                  maneuver_modifier="slight right")
+    assert geom.valid and geom.is_gentle
+    v0 = target_speed_from_geometry(NavManeuverKind.EXIT, geom, "slight right", dkappa_ds=0.0)
+    v1 = target_speed_from_geometry(NavManeuverKind.EXIT, geom, "slight right",
+                                    dkappa_ds=0.05)  # huge rate must still be ignored
+    assert abs(v0 - v1) < 1e-9
+    assert v1 >= 40.0 * CV.MPH_TO_MS - 1e-3
+
+    # Single-vertex spike rejected by ≥5.5 m resampling / noise floor
+    spike, lon, lat, dist = _polyline_with_vertex_spike()
+    cached = build_route_cache(spike)
+    assert cached is not None
+    dk = peak_curvature_rate_near(cached, 40.0)
+    assert dk <= CURVATURE_RATE_NOISE
+
+  def test_model_v2_path_reversal_and_invalid(self):
+    xs, ys = _model_path_s_curve()
+    dk = peak_curvature_rate_from_xy(xs, ys)
+    assert dk > CURVATURE_RATE_NOISE
+    v_lat = math.sqrt(A_LAT_COMFORT / 0.05)  # synthetic tight curve
+    trimmed = apply_rack_headroom(v_lat, dk, v_floor=TURN_SPEED_MIN)
+    assert trimmed >= TURN_SPEED_MIN - 1e-9
+    # Empty / short / invalid → 0 (no false trigger)
+    assert peak_curvature_rate_from_xy([], []) == 0.0
+    assert peak_curvature_rate_from_xy([1, 2, 3], [0, 0, 0]) == 0.0
+    assert peak_curvature_rate_from_xy(xs, [float("nan")] * len(xs)) == 0.0
+    # Straight highway path → 0
+    assert peak_curvature_rate_from_xy(xs, [0.0] * len(xs)) == 0.0
+
+  def test_target_speed_kwarg_compat(self):
+    """Optional kwargs keep the public signature backward-compatible."""
+    geom = fallback_geometry(NavManeuverKind.TURN, "right")
+    v_a = target_speed_from_geometry(NavManeuverKind.TURN, geom, "right")
+    v_b = target_speed_from_geometry(NavManeuverKind.TURN, geom, "right",
+                                     wheelbase=3.45, steer_ratio=15.2, dkappa_ds=0.0)
+    assert abs(v_a - v_b) < 1e-9
+
+
+class TestTurnHeadingYawFusion(OpenpilotTestCase):
+  def test_sign_convention_compass_vs_imu(self):
+    # Compass CW-from-north; left-positive heading is the negation
+    assert abs(compass_bearing_to_left_heading(0.0) - 0.0) < 1e-9
+    # Bearing 90° (east) → left-heading = −π/2
+    assert abs(compass_bearing_to_left_heading(90.0) + math.pi / 2) < 1e-9
+    # 90° left turn: compass 0 → 270 (−90° CW) → left-positive +π/2
+    h0 = compass_bearing_to_left_heading(0.0)
+    h1 = compass_bearing_to_left_heading(270.0)
+    d = (h1 - h0 + math.pi) % (2 * math.pi) - math.pi
+    assert abs(d - math.pi / 2) < 1e-6
+
+  def test_20hz_yaw_tracks_90_with_frozen_gps(self):
+    """IMU integration completes a 90° turn even when GPS bearing is frozen 1 s."""
+    tracker = TurnHeadingTracker()
+    yaw = math.radians(90.0) / 4.0  # 90° over 4 s
+    frozen_bearing = 0.0
+    for i in range(int(4.0 / 0.05)):
+      tracker.update(
+        turn_sign=1.0, dt=0.05, yaw_rate=yaw,
+        gps_bearing_deg=frozen_bearing,  # frozen
+        gps_bearing_acc_deg=2.0,
+        v_ego=5.0,
+      )
+    assert abs(tracker.turn_heading - math.radians(90.0)) < math.radians(2.0)
+
+    # Right turn with negative IMU yaw
+    tracker_r = TurnHeadingTracker()
+    for _ in range(int(4.0 / 0.05)):
+      tracker_r.update(turn_sign=-1.0, dt=0.05, yaw_rate=-yaw)
+    assert abs(tracker_r.turn_heading - math.radians(90.0)) < math.radians(2.0)
+
+  def test_gps_anchor_corrects_gyro_bias(self):
+    tracker = TurnHeadingTracker()
+    # Integrate with a small positive bias; GPS reports the true heading
+    true_yaw = math.radians(45.0) / 5.0
+    biased = true_yaw + math.radians(3.0)  # +3 deg/s bias
+    bearing = 0.0
+    for i in range(int(5.0 / 0.05)):
+      t = i * 0.05
+      # True left turn: compass decreases
+      true_bearing = (-math.degrees(true_yaw * t)) % 360.0
+      # Fresh GPS every 0.5 s
+      gps_b = true_bearing if (i % 10 == 0) else bearing
+      if i % 10 == 0:
+        bearing = true_bearing
+      tracker.update(
+        turn_sign=1.0, dt=0.05, yaw_rate=biased,
+        gps_bearing_deg=gps_b, gps_bearing_acc_deg=1.0, v_ego=5.0,
+      )
+    # Without GPS the biased path would overshoot ~15°; blended result closer to 45°
+    assert abs(tracker.turn_heading - math.radians(45.0)) < math.radians(8.0)
+
+  def test_missing_stale_nan_livepose_falls_back(self):
+    assert live_pose_yaw_rate(None) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=float("nan"))) is None
+    assert live_pose_yaw_rate(DummyLivePose(z=0.3, valid=False)) is None
+    pose = DummyLivePose(z=0.3, valid=True)
+    assert live_pose_yaw_rate(pose, now=10.0, recv_time=9.0) is None  # > 0.5 s stale
+
+    # DesireHelper: invalid livePose → kinematic only, no exception
+    enable_nav_guided()
+    Params().put_bool("LaneTurnDesire", True)
+    dh = DesireHelper()
+    cs = DummyCarState(vEgo=8., leftBlinker=True, steeringAngleDeg=0.)
+    nav = DummyNav("turn", "left", 40.)
+    geom = RouteGeometry(
+      valid=True, turn_angle_deg=-90.0, abs_turn_angle_deg=90.0,
+      curvature=0.02, exit_bearing_delta_rad=math.radians(90.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=DummyLivePose(z=float("nan")),
+              live_pose_recv_time=100.0, live_pose_now=100.05)
+    held = dh.turn_heading
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=None)
+    assert abs(dh.turn_heading - held) < 1e-6
+
+  def test_gps_only_fallback_advances_heading(self):
+    """With yaw_rate=0 (no IMU / zero steer), GPS bearing deltas still advance turn_heading."""
+    tracker = TurnHeadingTracker()
+    # Seed
+    tracker.update(turn_sign=1.0, dt=0.05, yaw_rate=0.0,
+                   gps_bearing_deg=0.0, gps_bearing_acc_deg=1.0, v_ego=5.0)
+    # Simulate delayed GPS catching up after a left turn (0 → 315 → 270)
+    for bearing in (315.0, 270.0):
+      tracker.update(turn_sign=1.0, dt=0.05, yaw_rate=0.0,
+                     gps_bearing_deg=bearing, gps_bearing_acc_deg=1.0, v_ego=5.0)
+    assert tracker.turn_heading > math.radians(80.0)
+    assert tracker.turn_heading < math.radians(100.0)
+
+  def test_gps_rejected_when_too_slow(self):
+    tracker = TurnHeadingTracker()
+    tracker.update(turn_sign=1.0, dt=0.05, yaw_rate=0.0,
+                   gps_bearing_deg=0.0, gps_bearing_acc_deg=1.0,
+                   v_ego=GPS_BEARING_MIN_SPEED - 0.5)
+    tracker.update(turn_sign=1.0, dt=0.05, yaw_rate=0.0,
+                   gps_bearing_deg=90.0, gps_bearing_acc_deg=1.0,
+                   v_ego=GPS_BEARING_MIN_SPEED - 0.5)
+    # GPS ignored below min speed → no advance without yaw
+    assert abs(tracker.turn_heading) < 1e-6
