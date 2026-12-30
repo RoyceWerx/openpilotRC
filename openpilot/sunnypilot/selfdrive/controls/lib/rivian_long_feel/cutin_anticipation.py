@@ -37,6 +37,7 @@ CUTIN_OUTWARD_FRAMES = 2  # consecutive clear-outward frames before hard reset
 CUTIN_EMA_ALPHA = 0.35  # EMA on |yRel| for noise-tolerant inward tracking
 CUTIN_CONFIRM_V_INWARD = 0.25  # m/s — required smoothed inward |y| rate to *arm*
 CUTIN_HOLD_V_INWARD = 0.10  # m/s — required ongoing inward |y| rate once confirmed
+CUTIN_RAW_INWARD_MIN = 0.02  # m/frame — raw |y| must still be closing (blocks EMA-lag after a jump)
 CUTIN_NET_INWARD_MIN = 0.30  # m — net EMA inward over the confirmation window
 CUTIN_D_REL_MAX = 55.0  # m — far adjacent drift is not an imminent cut-in
 CUTIN_D_REL_MIN = 3.0  # m — ignore bumper/glitch points
@@ -181,8 +182,11 @@ class CutInAnticipation:
     mem.last_seen_s = self._time_s
     mem.v_inward = v_inward
 
-    if v_inward >= CUTIN_CONFIRM_V_INWARD:
-      # Sustained confirm-grade inward motion
+    # Confirm-grade inward requires BOTH EMA rate and raw closing this frame.
+    # EMA lag after a one-frame jump otherwise looks like continued inward while flat.
+    closing_now = v_inward >= CUTIN_CONFIRM_V_INWARD and dy_raw >= CUTIN_RAW_INWARD_MIN
+
+    if closing_now:
       mem.converging_s += self.dt
       mem.outward_streak = 0
     elif dy_raw <= -CUTIN_Y_JITTER or v_inward < -CUTIN_HOLD_V_INWARD:
@@ -195,7 +199,7 @@ class CutInAnticipation:
         return False
       # else: tolerate brief noise; do not grow converging_s
     else:
-      # Flat / stall / weak inward — do not grow timer
+      # Flat / stall / weak inward — do not grow timer (EMA lag alone is not enough)
       mem.outward_streak = 0
 
     mem.y_abs = y_abs
@@ -204,15 +208,15 @@ class CutInAnticipation:
 
     if was_confirmed:
       # Ongoing inward required — stall or reverse drops confirmation immediately
-      if v_inward >= CUTIN_HOLD_V_INWARD:
+      if v_inward >= CUTIN_HOLD_V_INWARD and dy_raw >= -CUTIN_Y_JITTER:
         return True
       self.confirmed_track_id = None
       return False
 
-    # Arm only with sustained confirm-grade inward + meaningful net travel
+    # Arm only while still actively closing now (EMA rate + raw), with sustained history
     if mem.converging_s + 1e-9 < CUTIN_PERSIST_S:
       return False
-    if v_inward < CUTIN_CONFIRM_V_INWARD:
+    if not closing_now:  # current/recent inward must still be confirm-grade (no 1-frame blip)
       return False
     if net_inward < CUTIN_NET_INWARD_MIN:
       return False

@@ -80,20 +80,39 @@ def test_noisy_but_converging_track_confirms(cutin):
 
 
 def test_flat_after_jump_false_positive_rejected(cutin):
-  """Route 63 pattern: one inward jump (-3.00→-2.62) then flat/outward must never arm."""
+  """Route 63 seg 8: jump (-3.00→-2.62) then flat must produce 0 armed frames.
+
+  EMA lag after the jump can keep smoothed v_inward >= 0.25 for ~0.3 s while raw
+  |yRel| is already flat — arming must also require current/recent closing so we
+  never get a single-frame -0.09 m/s² comfort blip (tracks 10749 / 10802).
+  """
   planned = 0.43
-  y = 3.00
+  # Stay flat long enough that EMA-only confirm would have armed (and held briefly)
+  y_seq = [3.00, 2.62] + [2.62] * 2 + [2.59] * 10 + [2.76] * 4
   outs = []
-  outs.append(cutin.update(planned, v_ego=20.0, tracks=[track(10749, d_rel=40.0, y_rel=-y, v_rel=-4.0)]))
-  y = 2.62
-  outs.append(cutin.update(planned, v_ego=20.0, tracks=[track(10749, d_rel=40.0, y_rel=-y, v_rel=-4.0)]))
-  for y_flat in (2.62, 2.62, 2.65, 2.70, 2.74, 2.76, 2.80, 2.85, 2.88):
+  armed_frames = 0
+  for y_abs in y_seq:
     outs.append(cutin.update(
       planned, v_ego=20.0,
-      tracks=[track(10749, d_rel=40.0, y_rel=-y_flat, v_rel=-4.0)],
+      tracks=[track(10749, d_rel=40.0, y_rel=-y_abs, v_rel=-4.0)],
     ))
+    if cutin.confirmed_track_id is not None or cutin.active or outs[-1] < planned - 1e-9:
+      armed_frames += 1
+  assert armed_frames == 0, f"jump-then-flat armed for {armed_frames} frame(s); expected 0"
   assert cutin.confirmed_track_id is None
   assert all(o == planned for o in outs)
+
+  # Same pattern, opposite-side track id from the replay (10802)
+  c2 = CutInAnticipation(dt=DT_DEFAULT)
+  armed2 = 0
+  for y_abs in y_seq:
+    out = c2.update(
+      planned, v_ego=20.0,
+      tracks=[track(10802, d_rel=38.0, y_rel=+y_abs, v_rel=-4.0)],
+    )
+    if c2.confirmed_track_id is not None or c2.active or out < planned - 1e-9:
+      armed2 += 1
+  assert armed2 == 0
 
 
 def test_drel_above_55m_rejected(cutin):
