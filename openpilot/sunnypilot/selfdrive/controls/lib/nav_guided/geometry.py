@@ -55,6 +55,30 @@ BEARING_SMOOTH_HALF = 1
 # Comfortable lateral accel for geometry-based entry speed (matches SCC-Vision scale)
 A_LAT_COMFORT = 2.0  # m/s^2
 
+# Rack-headroom (dκ/ds) speed shaping — physics-exact companion to v_lat.
+# ω_wheel = steer_ratio · wheelbase · |dκ/ds| · v; keep under ~74% of Rivian
+# R1 EPS 250°/s ceiling (MAX_ANGLE_RATE=2.5°/10ms). Never raises speed above
+# v_lat / kind caps; never drops below TURN_SPEED_MIN (or kind floor).
+DEFAULT_WHEELBASE_M = 3.45
+DEFAULT_STEER_RATIO = 15.2
+OMEGA_SAFE_RAD = math.radians(185.0)  # ≈ 74% of 250°/s
+# Resample κ(s) at ≥8 m chords so single-vertex GPS/Mapbox kinks can't
+# inflate |dκ/ds| into a false slowdown on ordinary intersection corners.
+CURVATURE_RATE_MIN_DS_M = 8.0
+# Reject absurd κ jumps between adjacent smoothed samples (1/m).
+CURVATURE_RATE_MAX_JUMP = 0.12
+# Below this |dκ/ds| (1/m²) treat as zero. Safe to sit near real S-curve rates
+# (~0.004–0.02) because the opposite-sign gate rejects ordinary corners.
+CURVATURE_RATE_NOISE = 0.003
+# Opposite-sign reversal gate: both lobes must exceed this |κ| (1/m) so a
+# single-direction corner (even with a −0.14 vertex kink) never arms v_rack.
+# Real S-curves / roundabout entry→exit unwind clear this easily.
+CURVATURE_REVERSAL_MIN_KAPPA = 0.01
+# Live modelV2 path window for real-time rack-headroom (ignore near-zero noise).
+MODEL_PATH_X_MIN_M = 4.0
+MODEL_PATH_X_MAX_M = 30.0
+MODEL_PATH_MIN_POINTS = 8
+
 # Clamp bands for geometry-derived target speeds
 TURN_SPEED_MIN = 8.0 * CV.MPH_TO_MS
 TURN_SPEED_MAX = 25.0 * CV.MPH_TO_MS
@@ -115,6 +139,9 @@ class RouteGeometry:
   exit_bearing_delta_rad: float  # expected heading change through the turn (unsigned rad)
   from_route: bool           # False when filled from instruction heuristics only
   apex_offset_m: float = 0.0  # along-path shift from nominal maneuver to curvature apex
+  # Peak |dκ/ds| (1/m²) over the maneuver window from signed curvature samples.
+  # 0.0 → rack-headroom is a no-op (straight / sparse / instruction fallback).
+  peak_curvature_rate: float = 0.0
 
   @property
   def is_sharp(self) -> bool:
@@ -177,6 +204,227 @@ def _menger_curvature(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
   if denom < 1e-6:
     return 0.0
   return float(2.0 * area2 / denom)
+
+
+def _signed_menger_curvature(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+  """Signed curvature (1/m): + = left (CCW) in east/north or x-forward/y-left frames."""
+  ab = float(np.linalg.norm(b - a))
+  bc = float(np.linalg.norm(c - b))
+  ca = float(np.linalg.norm(a - c))
+  if ab < 0.5 or bc < 0.5 or ca < 0.5:
+    return 0.0
+  cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+  denom = ab * bc * ca
+  if denom < 1e-6:
+    return 0.0
+  return float(2.0 * cross / denom)
+
+
+def _signed_curvature_at(cached: "CachedRoutePolyline", s: float,
+                         chord_m: float = CURVATURE_RATE_MIN_DS_M) -> float:
+  """Signed path curvature at along-path distance s via heading change over ±chord.
+
+  Compass bearings are CW-from-north (+right). Negate so +κ matches left-positive
+  vehicle/IMU convention used by rack-headroom and turn_heading.
+  """
+  behind = _local_at_distance(cached, s - chord_m)
+  at = _local_at_distance(cached, s)
+  ahead = _local_at_distance(cached, s + chord_m)
+  dpsi_compass = math.radians(_angle_diff_deg(_bearing_deg(at, ahead), _bearing_deg(behind, at)))
+  # Heading change over ~2·chord of path; +left after sign flip.
+  return float(-dpsi_compass / max(2.0 * chord_m, 1e-3))
+
+
+def _median3(values: np.ndarray) -> np.ndarray:
+  """3-point median filter; ends keep their neighbor-median with themselves."""
+  n = len(values)
+  if n < 3:
+    return values.copy()
+  out = np.empty_like(values)
+  out[0] = np.median(values[:2])
+  out[-1] = np.median(values[-2:])
+  for i in range(1, n - 1):
+    out[i] = np.median(values[i - 1:i + 2])
+  return out
+
+
+def _peak_reversal_curvature_rate(samples_s: np.ndarray, kappas: np.ndarray,
+                                  *, min_ds: float) -> float:
+  """Peak |dκ/ds| only across opposite-sign smoothed κ lobes (true reversals).
+
+  Ordinary single-direction corners (even with a sharp Mapbox vertex) never
+  arm v_rack — v_lat already handles those. Finds the strongest opposite-sign
+  lobe pair with both |κ| ≥ CURVATURE_REVERSAL_MIN_KAPPA and span ≥ min_ds,
+  then returns |Δκ|/Δs. Adjacent-only checks miss 8–12 m reversals after
+  median smoothing.
+  """
+  if len(samples_s) < 2 or len(kappas) != len(samples_s):
+    return 0.0
+  smoothed = _median3(np.asarray(kappas, dtype=np.float64))
+  s = np.asarray(samples_s, dtype=np.float64)
+
+  # Collect local extrema that clear the reversal floor (sign-preserving peaks)
+  peaks: list[tuple[float, float]] = []  # (s, kappa)
+  n = len(smoothed)
+  for i in range(n):
+    k = float(smoothed[i])
+    if abs(k) < CURVATURE_REVERSAL_MIN_KAPPA:
+      continue
+    if i == 0 or i == n - 1:
+      peaks.append((float(s[i]), k))
+      continue
+    # Local extremum in magnitude with consistent neighborhood sign
+    if abs(k) >= abs(float(smoothed[i - 1])) and abs(k) >= abs(float(smoothed[i + 1])):
+      peaks.append((float(s[i]), k))
+
+  # Also consider the global max+ and max− in the window (roundabout lobes)
+  pos_i = int(np.argmax(smoothed)) if n else -1
+  neg_i = int(np.argmin(smoothed)) if n else -1
+  if pos_i >= 0 and float(smoothed[pos_i]) >= CURVATURE_REVERSAL_MIN_KAPPA:
+    peaks.append((float(s[pos_i]), float(smoothed[pos_i])))
+  if neg_i >= 0 and float(smoothed[neg_i]) <= -CURVATURE_REVERSAL_MIN_KAPPA:
+    peaks.append((float(s[neg_i]), float(smoothed[neg_i])))
+
+  peak = 0.0
+  for i in range(len(peaks)):
+    for j in range(i + 1, len(peaks)):
+      s0, k0 = peaks[i]
+      s1, k1 = peaks[j]
+      if k0 * k1 >= 0.0:
+        continue
+      ds = abs(s1 - s0)
+      if ds < min_ds * 0.85:
+        continue
+      dk = abs(k1 - k0)
+      if dk > CURVATURE_RATE_MAX_JUMP * 2.0:  # lobe-to-lobe can exceed adjacent jump cap
+        # Still physical for a full reversal; clamp contribution via ds floor
+        pass
+      peak = max(peak, dk / ds)
+  return float(peak) if peak > CURVATURE_RATE_NOISE else 0.0
+
+
+def peak_curvature_rate_near(cached: "CachedRoutePolyline | None", center_m: float,
+                             half_window_m: float = CURVATURE_HALF_WINDOW_M,
+                             *, min_ds: float = CURVATURE_RATE_MIN_DS_M) -> float:
+  """Peak |dκ/ds| (1/m²) from signed κ(s) over a smoothed arc-length window.
+
+  Samples at ≥`min_ds` (≥8 m) spacing, 3-point median-filters κ, and only
+  returns a rate across opposite-sign curvature lobes. A single GPS/Mapbox
+  vertex kink on an ordinary turn cannot fabricate a rack-headroom slowdown
+  or chatter as the ego window slides. Returns 0.0 when sparse/noisy/straight
+  or when there is no true reversal.
+  """
+  if cached is None or half_window_m <= 0.0 or min_ds < 1.0:
+    return 0.0
+  lo = max(0.0, float(center_m) - float(half_window_m))
+  hi = min(float(cached.distances[-1]), float(center_m) + float(half_window_m))
+  if hi - lo < 2.0 * min_ds:
+    return 0.0
+
+  # Uniform arc-length grid (≥ min_ds) — never denser than the noise floor.
+  n = max(3, int((hi - lo) / min_ds) + 1)
+  samples_s = np.linspace(lo, hi, n)
+  kappas = np.array([_signed_curvature_at(cached, float(s), chord_m=min_ds) for s in samples_s],
+                    dtype=np.float64)
+  return _peak_reversal_curvature_rate(samples_s, kappas, min_ds=min_ds)
+
+
+def peak_curvature_rate_from_xy(x, y, *,
+                                x_min: float = MODEL_PATH_X_MIN_M,
+                                x_max: float = MODEL_PATH_X_MAX_M,
+                                min_ds: float = CURVATURE_RATE_MIN_DS_M) -> float:
+  """Peak |dκ/ds| along a modelV2 (or any) path in vehicle frame (x fwd, y left).
+
+  Uses points with x ∈ [x_min, x_max], requires ≥ MODEL_PATH_MIN_POINTS raw
+  samples, smooths at ≥`min_ds` chords, median-filters κ, and only arms on
+  opposite-sign reversals. Returns 0.0 on invalid/empty/straight paths.
+  """
+  try:
+    xs = np.asarray(list(x), dtype=np.float64).reshape(-1)
+    ys = np.asarray(list(y), dtype=np.float64).reshape(-1)
+  except Exception:
+    return 0.0
+  if xs.size < MODEL_PATH_MIN_POINTS or ys.size != xs.size:
+    return 0.0
+  if not (np.all(np.isfinite(xs)) and np.all(np.isfinite(ys))):
+    return 0.0
+
+  mask = (xs >= x_min) & (xs <= x_max)
+  if int(np.count_nonzero(mask)) < 4:
+    return 0.0
+  pts = np.column_stack([xs[mask], ys[mask]])
+
+  # Arc length along the filtered polyline
+  deltas = np.diff(pts, axis=0)
+  seg = np.linalg.norm(deltas, axis=1)
+  if float(np.sum(seg)) < 2.0 * min_ds:
+    return 0.0
+  s = np.concatenate([[0.0], np.cumsum(seg)])
+
+  # Resample at ≥ min_ds; evaluate signed Menger on a 3-point window
+  samples_s: list[float] = [float(s[0])]
+  samples_xy: list[np.ndarray] = [pts[0]]
+  last_s = float(s[0])
+  for i in range(1, len(s)):
+    if float(s[i]) - last_s >= min_ds:
+      samples_s.append(float(s[i]))
+      samples_xy.append(pts[i])
+      last_s = float(s[i])
+  if len(samples_xy) < 3:
+    return 0.0
+
+  kappas: list[float] = []
+  kappa_s: list[float] = []
+  for i in range(1, len(samples_xy) - 1):
+    k = _signed_menger_curvature(samples_xy[i - 1], samples_xy[i], samples_xy[i + 1])
+    kappas.append(k)
+    kappa_s.append(samples_s[i])
+  if len(kappas) < 2:
+    return 0.0
+
+  return _peak_reversal_curvature_rate(
+    np.asarray(kappa_s, dtype=np.float64),
+    np.asarray(kappas, dtype=np.float64),
+    min_ds=min_ds,
+  )
+
+
+def rack_headroom_speed(dkappa_ds: float, *,
+                        wheelbase: float = DEFAULT_WHEELBASE_M,
+                        steer_ratio: float = DEFAULT_STEER_RATIO,
+                        omega_safe: float = OMEGA_SAFE_RAD) -> float:
+  """Max v (m/s) so |ω_wheel| = steer_ratio·wheelbase·|dκ/ds|·v ≤ omega_safe.
+
+  Returns +inf when |dκ/ds| is negligible (straight / gentle → no rack trim).
+  """
+  try:
+    denom = abs(float(steer_ratio) * float(wheelbase) * float(dkappa_ds))
+  except (TypeError, ValueError):
+    return float("inf")
+  if not math.isfinite(denom) or denom < 1e-12:
+    return float("inf")
+  return float(omega_safe / denom)
+
+
+def apply_rack_headroom(v_lat: float, dkappa_ds: float, *,
+                        v_floor: float,
+                        wheelbase: float = DEFAULT_WHEELBASE_M,
+                        steer_ratio: float = DEFAULT_STEER_RATIO) -> float:
+  """Combine lateral-accel and rack-headroom caps: max(v_floor, min(v_lat, v_rack)).
+
+  Only ever trims speed further when a rapid curvature reversal would saturate
+  the rack. Never raises above v_lat; never drops below v_floor.
+  """
+  if not math.isfinite(v_lat):
+    return float(v_floor)
+  if v_lat <= v_floor:
+    return float(v_floor)
+  if not math.isfinite(dkappa_ds) or abs(dkappa_ds) <= CURVATURE_RATE_NOISE:
+    return float(v_lat)
+  v_rack = rack_headroom_speed(dkappa_ds, wheelbase=wheelbase, steer_ratio=steer_ratio)
+  if not math.isfinite(v_rack):
+    return float(v_lat)
+  return float(max(v_floor, min(v_lat, v_rack)))
 
 
 def _smooth_bearings(bearings: np.ndarray, half: int = BEARING_SMOOTH_HALF) -> np.ndarray:
@@ -423,7 +671,7 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
   polyline angle beyond GEOMETRY_SIDE_MISMATCH_DEG returns empty so callers
   fall back instead of braking for the wrong curve.
   """
-  empty = RouteGeometry(False, 0.0, 0.0, 0.0, 0.0, False, 0.0)
+  empty = RouteGeometry(False, 0.0, 0.0, 0.0, 0.0, False, 0.0, 0.0)
   if route_coords is None or ego_lon is None or ego_lat is None:
     return empty
   if not math.isfinite(maneuver_distance) or maneuver_distance < 0:
@@ -506,6 +754,9 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
     if side == NavManeuverSide.RIGHT and turn_angle < -GEOMETRY_SIDE_MISMATCH_DEG:
       return empty
 
+  # Peak |dκ/ds| for rack-headroom — smoothed ≥5.5 m chords, fail-safe 0 on noise
+  dkappa = peak_curvature_rate_near(cached, sample_along)
+
   return RouteGeometry(
     valid=True,
     turn_angle_deg=float(turn_angle),
@@ -514,6 +765,7 @@ def analyze_route_geometry(route_coords: np.ndarray | None,
     exit_bearing_delta_rad=float(math.radians(abs(turn_angle))),
     from_route=True,
     apex_offset_m=float(apex),
+    peak_curvature_rate=float(dkappa),
   )
 
 
@@ -538,18 +790,27 @@ def fallback_geometry(kind: NavManeuverKind, maneuver_modifier: str | None) -> R
     exit_bearing_delta_rad=math.radians(angle),
     from_route=False,
     apex_offset_m=0.0,
+    peak_curvature_rate=0.0,
   )
 
 
 def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
-                               maneuver_modifier: str | None = None) -> float:
+                               maneuver_modifier: str | None = None, *,
+                               wheelbase: float = DEFAULT_WHEELBASE_M,
+                               steer_ratio: float = DEFAULT_STEER_RATIO,
+                               dkappa_ds: float | None = None) -> float:
   """Lateral-accel-bounded entry speed from curvature, with kind-specific clamps.
 
   Tight 90°+ intersection turns → slow so the R1S doesn't swing wide.
   Gentle highway forks → stay closer to cruise instead of dumping to 40 mph.
   Roundabouts → conservative entry (~12–15 mph) when geometry is sparse.
+
+  Optional `dkappa_ds` (else `geometry.peak_curvature_rate`) applies a physics-
+  exact rack-headroom cap alongside v_lat: v = max(v_floor, min(v_lat, v_rack)).
+  Only trims further on rapid steering reversals; never raises speed.
   """
   mod = (maneuver_modifier or "").strip().lower()
+  rate = float(geometry.peak_curvature_rate if dkappa_ds is None else dkappa_ds)
 
   # Sparse / instruction-only roundabout geometry → fixed conservative entry
   if kind == NavManeuverKind.ROUNDABOUT and (not geometry.from_route or geometry.curvature <= 1e-4):
@@ -566,6 +827,10 @@ def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
       return FALLBACK_ROUNDABOUT_DEFAULT
     return FALLBACK_TURN_DEFAULT
 
+  # Gentle forks / shallow curves: lateral-accel already keeps speed high and a
+  # sparse Mapbox kink must never dump via false |dκ/ds|. Skip rack trim.
+  apply_rack = not geometry.is_gentle
+
   if kind == NavManeuverKind.TURN:
     # Extra slowdown for sharp geometry so a heavy R1S doesn't exit wide.
     # Apex offset already biased the sample; still clip sharp turns harder.
@@ -573,18 +838,31 @@ def target_speed_from_geometry(kind: NavManeuverKind, geometry: RouteGeometry,
       v *= 0.85
     elif geometry.abs_turn_angle_deg >= 70.0:
       v *= 0.92
+    if apply_rack:
+      v = apply_rack_headroom(v, rate, v_floor=TURN_SPEED_MIN,
+                              wheelbase=wheelbase, steer_ratio=steer_ratio)
     return float(np.clip(v, TURN_SPEED_MIN, TURN_SPEED_MAX))
 
   if kind == NavManeuverKind.EXIT:
     if geometry.is_gentle:
       v = max(v, 45.0 * CV.MPH_TO_MS)
+    elif apply_rack:
+      v = apply_rack_headroom(v, rate, v_floor=EXIT_SPEED_MIN,
+                              wheelbase=wheelbase, steer_ratio=steer_ratio)
     return float(np.clip(v, EXIT_SPEED_MIN, EXIT_SPEED_MAX))
 
   if kind == NavManeuverKind.ROUNDABOUT:
     # Roundabout geometry often underestimates curvature at the island — bias slow.
     v *= 0.9
+    # Roundabouts always see entry→exit κ reversal — apply rack even if angle
+    # classification looks "gentle" from short chords.
+    v = apply_rack_headroom(v, rate, v_floor=ROUNDABOUT_SPEED_MIN,
+                            wheelbase=wheelbase, steer_ratio=steer_ratio)
     return float(np.clip(v, ROUNDABOUT_SPEED_MIN, ROUNDABOUT_SPEED_MAX))
 
+  if apply_rack:
+    v = apply_rack_headroom(v, rate, v_floor=TURN_SPEED_MIN,
+                            wheelbase=wheelbase, steer_ratio=steer_ratio)
   return float(np.clip(v, TURN_SPEED_MIN, TURN_SPEED_MAX))
 
 

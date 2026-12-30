@@ -11,6 +11,7 @@ share the same rising-edge / re-pulse / cooldown / BSM / road-edge guardrails.
 """
 from __future__ import annotations
 
+import math
 import time
 
 from openpilot.cereal import log, custom
@@ -108,6 +109,13 @@ def lane_guidance_supports(side: NavManeuverSide, lanes) -> bool:
 # chassis finishes tracking the exit bearing without over-rotating.
 EXIT_BEARING_STARTED_FRAC = 0.55
 EXIT_BEARING_COMPLETE_FRAC = 0.88
+# Never fire exit-bearing turn_complete while still mid-apex: route geometry can
+# under-report the real turn angle (e.g. 55° polyline vs ~75° actual), so the
+# 0.88 frac alone can release early with the wheel still cranked. Require the
+# car to be unwinding before releasing. Hard timeout / max-angle caps elsewhere
+# still prevent a stuck turn desire.
+TURN_COMPLETE_MAX_YAW_RATE = 0.15   # rad/s ≈ 8.6°/s — mid-apex was ~0.39
+TURN_COMPLETE_MAX_STEER_DEG = 90.0  # never drop while |steer| ≥ 90° (e.g. −208°)
 
 # Hold a brief steering-nudge confirmation long enough for DesireHelper's
 # preLaneChange to see torque_applied before nav_lc_active drops.
@@ -300,12 +308,16 @@ class NavGuidedDesire:
              nav_fresh: bool | None = None, now: float | None = None,
              geometry: RouteGeometry | None = None,
              turn_heading_rad: float = 0.0,
-             nav_recv_time: float | None = None) -> None:
+             nav_recv_time: float | None = None,
+             yaw_rate: float | None = None,
+             steering_angle_deg: float | None = None) -> None:
     """Update suggested turn / lane-change from nav.
 
     `geometry` (optional) widens/narrows the desire window and drives exit-bearing
     completion. `turn_heading_rad` is DesireHelper's accumulated heading toward
     the signalled side — used with geometry to finish the turn cleanly.
+    `yaw_rate` / `steering_angle_deg` (optional) gate exit-bearing release so a
+    under-reported polyline angle can't drop turn desire mid-apex.
     `nav_recv_time` (SubMaster recv_time) drives 20 Hz dead-reckoning between
     1 Hz navd ticks; frozen-distance only samples raw ticks.
     """
@@ -411,14 +423,23 @@ class NavGuidedDesire:
     self.exit_bearing_delta_rad = geom.exit_bearing_delta_rad
     self.geometry_from_route = bool(geom.from_route)
 
-    # Exit-bearing completion: heading has swept through the geometry turn
+    # Exit-bearing completion: heading has swept through the geometry turn,
+    # but only release once the car is actually unwinding (not mid-apex).
     if maneuver.kind in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT) and geom.exit_bearing_delta_rad > 0.1:
       frac = turn_heading_rad / geom.exit_bearing_delta_rad
-      self.turn_complete = frac >= EXIT_BEARING_COMPLETE_FRAC
+      heading_done = frac >= EXIT_BEARING_COMPLETE_FRAC
+      still_turning = False
+      if yaw_rate is not None and math.isfinite(float(yaw_rate)):
+        still_turning = still_turning or abs(float(yaw_rate)) >= TURN_COMPLETE_MAX_YAW_RATE
+      if steering_angle_deg is not None and math.isfinite(float(steering_angle_deg)):
+        still_turning = still_turning or abs(float(steering_angle_deg)) >= TURN_COMPLETE_MAX_STEER_DEG
+      self.turn_complete = bool(heading_done and not still_turning)
       if self.turn_complete:
         self.completed_turn_direction = (
           TurnDirection.turnLeft if maneuver.side == NavManeuverSide.LEFT else TurnDirection.turnRight
         )
+      else:
+        self.completed_turn_direction = TurnDirection.none
     else:
       self.turn_complete = False
       self.completed_turn_direction = TurnDirection.none
