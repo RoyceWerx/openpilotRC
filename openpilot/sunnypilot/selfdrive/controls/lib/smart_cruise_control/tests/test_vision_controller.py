@@ -16,7 +16,11 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import SmartCruiseControlVision, _ENTERING_PRED_LAT_ACC_TH
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import (
+  SmartCruiseControlVision,
+  _ENTERING_PRED_LAT_ACC_TH,
+  EXIT_RELEASE_JERK_MAX,
+)
 from openpilot.common.test import OpenpilotTestCase
 
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
@@ -207,3 +211,40 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
       assert self.scc_v.state == VisionState.enabled
 
   # TODO-SP: mock modelV2 data to test other states
+
+  def test_exit_release_slew_limits_upward_jerk(self):
+    """Leaving-state regain is jerk-limited (peak |Δa|/dt <= EXIT_RELEASE_JERK_MAX)."""
+    scc = self.scc_v
+    scc.state = VisionState.leaving
+    scc.is_active = True
+    scc._prev_a_cmd = -0.4  # mid-turn braking
+
+    # Raw leaving target jumps to +0.5 (would be ~18 m/s³ unslewed at DT_MDL)
+    a_slewed = scc._apply_exit_release_slew(0.5)
+    max_step = EXIT_RELEASE_JERK_MAX * DT_MDL
+    assert a_slewed <= -0.4 + max_step + 1e-9
+    assert (a_slewed - (-0.4)) / DT_MDL <= EXIT_RELEASE_JERK_MAX + 1e-6
+
+    # Multi-frame ramp eventually reaches the raw target without exceeding jerk cap
+    scc._prev_a_cmd = a_slewed
+    peak_jerk = (a_slewed - (-0.4)) / DT_MDL
+    for _ in range(int(2.0 / DT_MDL)):
+      a_next = scc._apply_exit_release_slew(0.5)
+      jerk = (a_next - scc._prev_a_cmd) / DT_MDL
+      peak_jerk = max(peak_jerk, jerk)
+      scc._prev_a_cmd = a_next
+      if abs(a_next - 0.5) < 1e-6:
+        break
+    assert peak_jerk <= EXIT_RELEASE_JERK_MAX + 1e-6
+    assert abs(scc._prev_a_cmd - 0.5) < 1e-6
+
+  def test_exit_release_braking_bypasses_slew(self):
+    """Sudden braking / lead-car decel during leaving passes through with zero delay."""
+    scc = self.scc_v
+    scc.state = VisionState.leaving
+    scc.is_active = True
+    scc._prev_a_cmd = 0.3
+
+    a_brake = scc._apply_exit_release_slew(-1.5)
+    assert a_brake == -1.5
+

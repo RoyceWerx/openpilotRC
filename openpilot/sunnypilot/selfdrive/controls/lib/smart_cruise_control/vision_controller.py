@@ -43,6 +43,11 @@ _TURNING_ACC_BP = [1.5, 2.3, 3.]  # absolute value of current lat acc
 
 _LEAVING_ACC = 0.5  # Conformable acceleration to regain speed while leaving a turn.
 
+# Upward-only aTarget slew while in LEAVING (turning→leaving jump). Active→inactive
+# cruise/MPC handoff soft-release lives in LongitudinalPlannerSP / scc_vision_exit.py
+# — Dec 29 replay showed in-controller soft-release cleared on downward a_ego steps.
+EXIT_RELEASE_JERK_MAX = 2.0  # m/s^3, upward-only during leaving
+
 
 class SmartCruiseControlVision:
   v_target: float = 0
@@ -65,6 +70,7 @@ class SmartCruiseControlVision:
     self.state = VisionState.disabled
     self.current_lat_acc = 0.
     self.max_pred_lat_acc = 0.
+    self._prev_a_cmd = 0.0
 
   def get_a_target_from_control(self) -> float:
     return self.a_target
@@ -74,6 +80,23 @@ class SmartCruiseControlVision:
       return max(self.v_target, MIN_V) + self.a_target * _NO_OVERSHOOT_TIME_HORIZON
 
     return V_CRUISE_UNSET
+
+  def _apply_exit_release_slew(self, a_raw: float) -> float:
+    """Upward-only jerk limit while in LEAVING (smooth turning→leaving regain).
+
+    CRITICAL: any downward / braking command (a_raw < a_prev) passes through immediately.
+    Active→inactive handoff is handled by LongitudinalPlannerSP.scc_vision_exit.
+    """
+    a_prev = self._prev_a_cmd
+
+    if a_raw < a_prev - 1e-9:
+      return a_raw
+
+    if self.state != VisionState.leaving:
+      return a_raw
+
+    max_a = a_prev + EXIT_RELEASE_JERK_MAX * DT_MDL
+    return float(min(a_raw, max_a))
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -195,7 +218,9 @@ class SmartCruiseControlVision:
     self._update_calculations(sm)
 
     self.is_enabled, self.is_active = self._update_state_machine()
-    self.a_target = self._update_solution()
+    a_raw = self._update_solution()
+    self.a_target = self._apply_exit_release_slew(a_raw)
+    self._prev_a_cmd = self.a_target
 
     self.output_v_target = self.get_v_target_from_control()
     self.output_a_target = self.get_a_target_from_control()

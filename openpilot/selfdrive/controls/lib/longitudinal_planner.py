@@ -139,6 +139,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, raw_should_stop = self.apply_armed_launch(output_a_target, raw_should_stop)
     self.output_should_stop = raw_should_stop
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    # SCC-Vision → cruise/MPC handoff: upward-only aTarget exit slew (never delays braking)
+    long_override = bool(sm['carControl'].cruiseControl.override)
+    self.output_a_target = float(self.apply_scc_vision_exit_slew(self.output_a_target, long_override=long_override))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
