@@ -58,8 +58,7 @@ def _wrap_pi(a: float) -> float:
 def compass_bearing_to_left_heading(bearing_deg: float) -> float:
   """Compass bearing (CW from north, deg) → left-positive heading (CCW from north, rad).
 
-  Device/IMU yaw_rate.z is +left (right-hand, z-up). Compass bearing increases
-  on a right turn, so the left-positive heading is the negation.
+  Compass bearing increases on a right turn, so left-positive heading is the negation.
   """
   return _wrap_pi(-math.radians(float(bearing_deg)))
 
@@ -67,10 +66,15 @@ def compass_bearing_to_left_heading(bearing_deg: float) -> float:
 def live_pose_yaw_rate(live_pose, *, now: float | None = None,
                        recv_time: float | None = None,
                        max_age: float = LIVE_POSE_STALE_S) -> float | None:
-  """Extract device-frame yaw rate (rad/s, + = left) from livePose/deviceMotion.
+  """Extract yaw rate (rad/s, + = left) from livePose/deviceMotion.
 
-  Accepts DeviceMotion (angularVelocityDevice.z + .valid) or LiveLocationKalman
-  (angularVelocityDevice.value[2] + .valid). Returns None when missing/stale/invalid.
+  openpilot device frame is X-forward, Y-right, Z-down, so raw
+  angularVelocityDevice.z / value[2] is **positive on right turns** and
+  **negative on left turns** (verified on R1S rlogs 00000061/63). Negate to
+  the left-positive convention used by turn_heading / desire exit-bearing.
+
+  Accepts DeviceMotion (`.z` + `.valid`) or LiveLocationKalman (`.value[2]`).
+  Returns None when missing/stale/invalid.
   """
   if live_pose is None:
     return None
@@ -97,17 +101,19 @@ def live_pose_yaw_rate(live_pose, *, now: float | None = None,
     if hasattr(ang, "z"):
       if not bool(getattr(ang, "valid", False)):
         return None
-      yaw = float(ang.z)
+      yaw_device = float(ang.z)
     else:
       if not bool(getattr(ang, "valid", False)):
         return None
       value = list(getattr(ang, "value", []) or [])
       if len(value) < 3:
         return None
-      yaw = float(value[2])
+      yaw_device = float(value[2])
   except Exception:
     return None
 
+  # Device Z-down → right-positive; convert to left-positive for turn_heading.
+  yaw = -yaw_device
   if not math.isfinite(yaw) or abs(yaw) > LIVE_POSE_YAW_MAX:
     return None
   return yaw
@@ -119,39 +125,37 @@ def kinematic_yaw_rate(v_ego: float, steering_angle_deg: float) -> float:
 
 
 class TurnHeadingTracker:
-  """20 Hz yaw-rate fusion into cumulative turn_heading with GPS bearing anchor.
+  """20 Hz yaw-rate fusion into cumulative turn_heading with GPS Δbearing anchor.
 
-  Primary: integrate livePose / deviceMotion yaw_rate (+left) between 1–5 Hz GPS
-  fixes so exit-bearing completion stays accurate on slow 90° turns. Secondary:
-  gently correct gyro drift against fresh GPS bearing when v_ego ≥ 2 m/s and
-  bearingAccuracyDeg is good. Fail-safe: missing/stale/invalid livePose → GPS
-  deltas (or kinematic yaw) with zero errors.
+  Primary: continuously integrate left-positive yaw_rate toward the signalled
+  side (no absolute compass origin). Secondary: when GPS bearing updates at
+  v_ego ≥ 2 m/s with good accuracy, apply only the *delta* between consecutive
+  valid fixes as a gentle complementary drift correction — never snap heading
+  to an absolute bearing (avoids the mid-turn GPS-lock jump at low start speed).
+  Fail-safe: missing/stale IMU → GPS Δbearing alone (or kinematic yaw).
   """
 
   def __init__(self):
     self.turn_heading = 0.0  # rad turned toward the signalled side
-    self._abs_heading = None  # left-positive absolute heading (rad), or None
-    self._heading0 = None     # absolute heading at turn start
     self._last_gps_bearing_deg = None
+    self._turn_heading_at_gps = 0.0  # turn_heading when last GPS sample landed
     self._last_t = None
     self._active = False
 
   def reset(self) -> None:
     self.turn_heading = 0.0
-    self._abs_heading = None
-    self._heading0 = None
     self._last_gps_bearing_deg = None
+    self._turn_heading_at_gps = 0.0
     self._last_t = None
     self._active = False
 
-  def seed(self, turn_heading_rad: float, turn_sign: float) -> None:
+  def seed(self, turn_heading_rad: float, turn_sign: float = 1.0) -> None:
     """Resume from an existing cumulative turn_heading (tests / mid-turn)."""
+    del turn_sign  # sign only needed by absolute-heading schemes; kept for API compat
     th = max(0.0, float(turn_heading_rad))
     self._active = True
     self.turn_heading = th
-    self._heading0 = 0.0
-    # Reconstruct absolute heading so further integration stays continuous
-    self._abs_heading = float(turn_sign) * th
+    self._turn_heading_at_gps = th
     self._last_gps_bearing_deg = None
 
   @staticmethod
@@ -178,63 +182,43 @@ class TurnHeadingTracker:
     if not self._active:
       self._active = True
       self.turn_heading = 0.0
-      self._heading0 = None
-      self._abs_heading = None
       self._last_gps_bearing_deg = None
+      self._turn_heading_at_gps = 0.0
 
     dt_clamped = float(dt) if math.isfinite(dt) else DT_MDL
     if not (0.0 < dt_clamped <= TURN_HEADING_DT_MAX):
       dt_clamped = DT_MDL
 
+    using_yaw = yaw_rate is not None and math.isfinite(yaw_rate) and abs(float(yaw_rate)) > 1e-4
+
+    # 20 Hz continuous integration — never touches a compass origin
+    if using_yaw:
+      self.turn_heading = max(0.0, self.turn_heading + float(turn_sign) * float(yaw_rate) * dt_clamped)
+
     gps_ok = self._gps_ok(gps_bearing_deg, gps_bearing_acc_deg, v_ego)
-    gps_heading = compass_bearing_to_left_heading(gps_bearing_deg) if gps_ok else None
-    bearing_changed = False
     if gps_ok and gps_bearing_deg is not None:
       bearing = float(gps_bearing_deg)
       if self._last_gps_bearing_deg is None:
-        bearing_changed = True
+        # First usable GPS lock mid-turn: remember bearing only — no absolute snap
+        self._last_gps_bearing_deg = bearing
+        self._turn_heading_at_gps = self.turn_heading
       else:
-        bearing_changed = abs(_wrap_pi(math.radians(bearing - self._last_gps_bearing_deg))) > 1e-4
-
-    # 20 Hz yaw integration (IMU or kinematic caller-supplied rate)
-    if yaw_rate is not None and math.isfinite(yaw_rate):
-      if self._abs_heading is None:
-        # Prefer GPS seed when the first sample arrives with a fix
-        if gps_heading is not None:
-          self._abs_heading = gps_heading
-          self._heading0 = gps_heading
-          self._last_gps_bearing_deg = float(gps_bearing_deg)
-        else:
-          self._abs_heading = 0.0
-          self._heading0 = 0.0
-      self._abs_heading = _wrap_pi(self._abs_heading + float(yaw_rate) * dt_clamped)
-      if self._heading0 is None:
-        self._heading0 = self._abs_heading
-
-    # GPS complementary anchor when a fresh fix arrives.
-    # With live IMU/kinematic yaw: gentle blend corrects slow gyro bias.
-    # With no usable yaw (livePose down + zero steer): snap to GPS (legacy path).
-    if gps_ok and gps_heading is not None and bearing_changed:
-      bearing = float(gps_bearing_deg)
-      using_yaw = yaw_rate is not None and math.isfinite(yaw_rate) and abs(float(yaw_rate)) > 1e-4
-      if self._abs_heading is None or self._heading0 is None:
-        self._abs_heading = gps_heading
-        self._heading0 = gps_heading
-      elif using_yaw:
-        err = _wrap_pi(gps_heading - self._abs_heading)
-        self._abs_heading = _wrap_pi(self._abs_heading + GPS_HEADING_BLEND * err)
-      else:
-        # 100% GPS-only fail-safe — no false stall when IMU is gone
-        self._abs_heading = gps_heading
-        if self._heading0 is None:
-          self._heading0 = gps_heading
-      self._last_gps_bearing_deg = bearing
-    elif gps_ok and gps_heading is not None and self._last_gps_bearing_deg is None:
-      self._last_gps_bearing_deg = float(gps_bearing_deg)
-
-    if self._abs_heading is not None and self._heading0 is not None:
-      delta = turn_sign * _wrap_pi(self._abs_heading - self._heading0)
-      self.turn_heading = max(0.0, float(delta))
+        d_compass = _wrap_pi(math.radians(bearing - self._last_gps_bearing_deg))
+        if abs(d_compass) > 1e-4:
+          # Compass CW → left-positive is negated; progress toward signalled side
+          gps_progress = float(turn_sign) * (-d_compass)
+          if using_yaw:
+            # Complementary: blend IMU-integrated heading toward GPS-interval estimate
+            gps_estimate = self._turn_heading_at_gps + gps_progress
+            self.turn_heading = max(
+              0.0,
+              (1.0 - GPS_HEADING_BLEND) * self.turn_heading + GPS_HEADING_BLEND * gps_estimate,
+            )
+          else:
+            # GPS-only fail-safe: accumulate Δbearing with no absolute origin
+            self.turn_heading = max(0.0, self.turn_heading + gps_progress)
+          self._last_gps_bearing_deg = bearing
+          self._turn_heading_at_gps = self.turn_heading
 
     self._last_t = now
     return self.turn_heading

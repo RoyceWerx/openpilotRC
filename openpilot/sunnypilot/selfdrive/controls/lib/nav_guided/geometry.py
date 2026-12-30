@@ -62,15 +62,18 @@ A_LAT_COMFORT = 2.0  # m/s^2
 DEFAULT_WHEELBASE_M = 3.45
 DEFAULT_STEER_RATIO = 15.2
 OMEGA_SAFE_RAD = math.radians(185.0)  # ≈ 74% of 250°/s
-# Resample κ(s) at ≥5.5 m chords so single-vertex GPS/Mapbox kinks can't
-# inflate |dκ/ds| into a false slowdown on a straight or gentle curve.
-CURVATURE_RATE_MIN_DS_M = 5.5
+# Resample κ(s) at ≥8 m chords so single-vertex GPS/Mapbox kinks can't
+# inflate |dκ/ds| into a false slowdown on ordinary intersection corners.
+CURVATURE_RATE_MIN_DS_M = 8.0
 # Reject absurd κ jumps between adjacent smoothed samples (1/m).
 CURVATURE_RATE_MAX_JUMP = 0.12
-# Below this |dκ/ds| (1/m²) treat as zero — straight / gentle highway.
-# Tuned above typical Mapbox slight-fork kink rates (~0.003–0.006) so a
-# sparse polyline corner never false-triggers rack trim on highway forks.
-CURVATURE_RATE_NOISE = 0.008
+# Below this |dκ/ds| (1/m²) treat as zero. Safe to sit near real S-curve rates
+# (~0.004–0.02) because the opposite-sign gate rejects ordinary corners.
+CURVATURE_RATE_NOISE = 0.003
+# Opposite-sign reversal gate: both lobes must exceed this |κ| (1/m) so a
+# single-direction corner (even with a −0.14 vertex kink) never arms v_rack.
+# Real S-curves / roundabout entry→exit unwind clear this easily.
+CURVATURE_REVERSAL_MIN_KAPPA = 0.01
 # Live modelV2 path window for real-time rack-headroom (ignore near-zero noise).
 MODEL_PATH_X_MIN_M = 4.0
 MODEL_PATH_X_MAX_M = 30.0
@@ -232,13 +235,84 @@ def _signed_curvature_at(cached: "CachedRoutePolyline", s: float,
   return float(-dpsi_compass / max(2.0 * chord_m, 1e-3))
 
 
+def _median3(values: np.ndarray) -> np.ndarray:
+  """3-point median filter; ends keep their neighbor-median with themselves."""
+  n = len(values)
+  if n < 3:
+    return values.copy()
+  out = np.empty_like(values)
+  out[0] = np.median(values[:2])
+  out[-1] = np.median(values[-2:])
+  for i in range(1, n - 1):
+    out[i] = np.median(values[i - 1:i + 2])
+  return out
+
+
+def _peak_reversal_curvature_rate(samples_s: np.ndarray, kappas: np.ndarray,
+                                  *, min_ds: float) -> float:
+  """Peak |dκ/ds| only across opposite-sign smoothed κ lobes (true reversals).
+
+  Ordinary single-direction corners (even with a sharp Mapbox vertex) never
+  arm v_rack — v_lat already handles those. Finds the strongest opposite-sign
+  lobe pair with both |κ| ≥ CURVATURE_REVERSAL_MIN_KAPPA and span ≥ min_ds,
+  then returns |Δκ|/Δs. Adjacent-only checks miss 8–12 m reversals after
+  median smoothing.
+  """
+  if len(samples_s) < 2 or len(kappas) != len(samples_s):
+    return 0.0
+  smoothed = _median3(np.asarray(kappas, dtype=np.float64))
+  s = np.asarray(samples_s, dtype=np.float64)
+
+  # Collect local extrema that clear the reversal floor (sign-preserving peaks)
+  peaks: list[tuple[float, float]] = []  # (s, kappa)
+  n = len(smoothed)
+  for i in range(n):
+    k = float(smoothed[i])
+    if abs(k) < CURVATURE_REVERSAL_MIN_KAPPA:
+      continue
+    if i == 0 or i == n - 1:
+      peaks.append((float(s[i]), k))
+      continue
+    # Local extremum in magnitude with consistent neighborhood sign
+    if abs(k) >= abs(float(smoothed[i - 1])) and abs(k) >= abs(float(smoothed[i + 1])):
+      peaks.append((float(s[i]), k))
+
+  # Also consider the global max+ and max− in the window (roundabout lobes)
+  pos_i = int(np.argmax(smoothed)) if n else -1
+  neg_i = int(np.argmin(smoothed)) if n else -1
+  if pos_i >= 0 and float(smoothed[pos_i]) >= CURVATURE_REVERSAL_MIN_KAPPA:
+    peaks.append((float(s[pos_i]), float(smoothed[pos_i])))
+  if neg_i >= 0 and float(smoothed[neg_i]) <= -CURVATURE_REVERSAL_MIN_KAPPA:
+    peaks.append((float(s[neg_i]), float(smoothed[neg_i])))
+
+  peak = 0.0
+  for i in range(len(peaks)):
+    for j in range(i + 1, len(peaks)):
+      s0, k0 = peaks[i]
+      s1, k1 = peaks[j]
+      if k0 * k1 >= 0.0:
+        continue
+      ds = abs(s1 - s0)
+      if ds < min_ds * 0.85:
+        continue
+      dk = abs(k1 - k0)
+      if dk > CURVATURE_RATE_MAX_JUMP * 2.0:  # lobe-to-lobe can exceed adjacent jump cap
+        # Still physical for a full reversal; clamp contribution via ds floor
+        pass
+      peak = max(peak, dk / ds)
+  return float(peak) if peak > CURVATURE_RATE_NOISE else 0.0
+
+
 def peak_curvature_rate_near(cached: "CachedRoutePolyline | None", center_m: float,
                              half_window_m: float = CURVATURE_HALF_WINDOW_M,
                              *, min_ds: float = CURVATURE_RATE_MIN_DS_M) -> float:
   """Peak |dκ/ds| (1/m²) from signed κ(s) over a smoothed arc-length window.
 
-  Samples at ≥`min_ds` spacing so a single GPS/Mapbox vertex kink cannot create
-  a false rack-headroom slowdown. Returns 0.0 when sparse/noisy/straight.
+  Samples at ≥`min_ds` (≥8 m) spacing, 3-point median-filters κ, and only
+  returns a rate across opposite-sign curvature lobes. A single GPS/Mapbox
+  vertex kink on an ordinary turn cannot fabricate a rack-headroom slowdown
+  or chatter as the ego window slides. Returns 0.0 when sparse/noisy/straight
+  or when there is no true reversal.
   """
   if cached is None or half_window_m <= 0.0 or min_ds < 1.0:
     return 0.0
@@ -252,17 +326,7 @@ def peak_curvature_rate_near(cached: "CachedRoutePolyline | None", center_m: flo
   samples_s = np.linspace(lo, hi, n)
   kappas = np.array([_signed_curvature_at(cached, float(s), chord_m=min_ds) for s in samples_s],
                     dtype=np.float64)
-
-  peak = 0.0
-  for i in range(1, len(samples_s)):
-    ds = float(samples_s[i] - samples_s[i - 1])
-    if ds < min_ds * 0.85:
-      continue
-    dk = abs(float(kappas[i] - kappas[i - 1]))
-    if dk > CURVATURE_RATE_MAX_JUMP:
-      continue  # outlier jump — skip, do not poison the peak
-    peak = max(peak, dk / ds)
-  return float(peak) if peak > CURVATURE_RATE_NOISE else 0.0
+  return _peak_reversal_curvature_rate(samples_s, kappas, min_ds=min_ds)
 
 
 def peak_curvature_rate_from_xy(x, y, *,
@@ -272,8 +336,8 @@ def peak_curvature_rate_from_xy(x, y, *,
   """Peak |dκ/ds| along a modelV2 (or any) path in vehicle frame (x fwd, y left).
 
   Uses points with x ∈ [x_min, x_max], requires ≥ MODEL_PATH_MIN_POINTS raw
-  samples, smooths at ≥`min_ds` chords, and rejects outlier κ jumps. Returns
-  0.0 on invalid/empty/straight paths (zero false triggers).
+  samples, smooths at ≥`min_ds` chords, median-filters κ, and only arms on
+  opposite-sign reversals. Returns 0.0 on invalid/empty/straight paths.
   """
   try:
     xs = np.asarray(list(x), dtype=np.float64).reshape(-1)
@@ -318,16 +382,11 @@ def peak_curvature_rate_from_xy(x, y, *,
   if len(kappas) < 2:
     return 0.0
 
-  peak = 0.0
-  for i in range(1, len(kappas)):
-    ds = kappa_s[i] - kappa_s[i - 1]
-    if ds < min_ds * 0.5:
-      continue
-    dk = abs(kappas[i] - kappas[i - 1])
-    if dk > CURVATURE_RATE_MAX_JUMP:
-      continue
-    peak = max(peak, dk / ds)
-  return float(peak) if peak > CURVATURE_RATE_NOISE else 0.0
+  return _peak_reversal_curvature_rate(
+    np.asarray(kappa_s, dtype=np.float64),
+    np.asarray(kappas, dtype=np.float64),
+    min_ds=min_ds,
+  )
 
 
 def rack_headroom_speed(dkappa_ds: float, *,
