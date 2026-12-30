@@ -7,6 +7,7 @@ from opendbc.car.rivian.ext_controller import ExternalController, get_safety_CP 
 from opendbc.car.rivian.riviancan import create_angle_steering, create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status, \
                                          create_acm_status
 from opendbc.car.rivian.values import CarControllerParams, RivianFlags, apply_rivian_vdm_accel
+from opendbc.car.rivian.vdm_regen_adapt import VdmRegenAdapt
 
 from opendbc.sunnypilot.car.rivian.mads import MadsCarController
 
@@ -27,6 +28,9 @@ class CarController(CarControllerBase, MadsCarController):
     self.long_cmd_counter = 0
     self.accel_cmd_last = 0.0
     self._zc_slewing = False  # multi-frame regen→accel zero-crossing latch
+    # Online residual-adapted delta around PR #16 VDM FF (never reads fuelGauge/SOC)
+    self.vdm_regen_adapt = VdmRegenAdapt(dt=CarControllerParams.VDM_CTRL_DT)
+    self.regen_taper_ratio = 0.0  # HUD telemetry hook (0=nominal … 1=weak regen)
     # set by card: False while selfdrived has a NO_ENTRY event (openpilot would refuse to engage)
     self.openpilot_engageable = True
     # why an ACC press did nothing, for card to show: 'blocked' (hidden from the ACM), 'notReady' or 'lowSpeed' (ACM declined)
@@ -90,18 +94,43 @@ class CarController(CarControllerBase, MadsCarController):
         # Standstill / stopping hold and inactive long: keep base request, but never add VDM FF
         standstill_hold = bool(CS.out.standstill or CS.out.cruiseState.standstill or
                                actuators.longControlState == LongCtrlState.stopping)
+        long_active = bool(CC.longActive)
+        long_override = bool(getattr(CC.cruiseControl, "override", False))
+        # Residual adapt around PR #16 table — never uses fuelGauge/SOC (always 0 on Gen1 R1S)
+        adaptive_delta, self.regen_taper_ratio = self.vdm_regen_adapt.update(
+          cmd_accel=accel_cmd,
+          a_ego=float(CS.out.aEgo),
+          v_ego=float(CS.out.vEgo),
+          long_active=long_active and not standstill_hold,
+          gear_drive=bool(CS.out.gearShifter == GearShifter.drive),
+          gas_pressed=bool(CS.out.gasPressed),
+          brake_pressed=bool(CS.out.brakePressed),
+          long_override=long_override,
+          carstate_fresh=True,
+        )
         accel, self._zc_slewing = apply_rivian_vdm_accel(
           accel_cmd,
-          long_active=bool(CC.longActive),
+          long_active=long_active,
           standstill_hold=standstill_hold,
           gas_pressed=bool(CS.out.gasPressed),
           brake_pressed=bool(CS.out.brakePressed),
           prev_accel_out=self.accel_cmd_last,
           zc_slewing=self._zc_slewing,
+          adaptive_delta=adaptive_delta,
         )
       else:
         accel = 0.0
         self._zc_slewing = False
+        self.regen_taper_ratio = self.vdm_regen_adapt.update(
+          cmd_accel=0.0,
+          a_ego=float(CS.out.aEgo),
+          v_ego=float(CS.out.vEgo),
+          long_active=False,
+          gear_drive=bool(CS.out.gearShifter == GearShifter.drive),
+          gas_pressed=bool(CS.out.gasPressed),
+          brake_pressed=bool(CS.out.brakePressed),
+          long_override=bool(getattr(CC.cruiseControl, "override", False)),
+        )[1]
       self.accel_cmd_last = accel
       self.long_cmd_counter += 1
       can_sends.append(create_longitudinal(self.packer, self.long_cmd_counter, accel, long_enabled))
