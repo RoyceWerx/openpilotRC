@@ -276,6 +276,17 @@ class DesireHelper:
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
+    # Prefer live IMU yaw when valid/fresh; fall back to kinematic steer integration.
+    # Computed before nav_guided so exit-bearing turn_complete can gate on mid-apex
+    # yaw/steer (route geometry under-reporting must not drop turn desire early).
+    imu_yaw = live_pose_yaw_rate(
+      live_pose, now=live_pose_now, recv_time=live_pose_recv_time,
+    )
+    if imu_yaw is not None:
+      yaw_rate = imu_yaw
+    else:
+      yaw_rate = kinematic_yaw_rate(v_ego, carstate.steeringAngleDeg)
+
     # Nav-guided turns / exit lane changes (same DesireHelper → modeld path for Jetlink + fallback)
     self.nav_guided.update(
       carstate, lateral_active, nav_instruction,
@@ -285,6 +296,8 @@ class DesireHelper:
       turn_heading_rad=self.turn_heading,
       nav_recv_time=nav_recv_time,
       geometry=nav_geometry,
+      yaw_rate=yaw_rate,
+      steering_angle_deg=carstate.steeringAngleDeg,
     )
     if self.nav_guided.turn_direction != TurnDirection.none:
       # Nav turn overrides blinker lane-turn when both agree or nav is Auto
@@ -390,18 +403,8 @@ class DesireHelper:
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1
       turn_sign = 1. if self.lane_turn_direction == TurnDirection.turnLeft else -1.  # steering angle + = left
-      # Prefer live IMU yaw when valid/fresh; fall back to kinematic steer integration.
-      # TurnHeadingTracker also gently anchors against GPS bearing when available.
-      imu_yaw = live_pose_yaw_rate(
-        live_pose, now=live_pose_now, recv_time=live_pose_recv_time,
-      )
-      if imu_yaw is not None:
-        yaw_rate = imu_yaw
-      else:
-        # No livePose: kinematic fills the yaw slot; tracker still accepts GPS
-        # deltas so a frozen GPS bearing doesn't stall exit-bearing completion
-        # when IMU returns (and GPS-only still advances between good fixes).
-        yaw_rate = kinematic_yaw_rate(v_ego, carstate.steeringAngleDeg)
+      # TurnHeadingTracker integrates the yaw computed above (IMU or kinematic)
+      # and gently anchors against GPS bearing deltas when available.
       # Honor externally advanced turn_heading (tests / mid-turn resume) so a
       # manually latched EXIT_BEARING_* seed isn't overwritten by the tracker.
       if self.turn_heading > self._turn_heading_tracker.turn_heading + 1e-3:

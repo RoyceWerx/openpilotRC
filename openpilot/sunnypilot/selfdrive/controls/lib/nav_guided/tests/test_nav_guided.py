@@ -100,6 +100,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import (
   EXIT_BEARING_STARTED_FRAC,
   EXIT_LC_MAX_M,
   EXIT_LC_MAX_CEILING_M,
+  TURN_COMPLETE_MAX_STEER_DEG,
+  TURN_COMPLETE_MAX_YAW_RATE,
   TURN_DESIRE_MAX_M,
   TURN_DESIRE_MAX_SPEED,
   WINDOW_HYSTERESIS_M,
@@ -854,11 +856,17 @@ class TestNavDesireHelperIntegration(OpenpilotTestCase):
       dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True,
                 nav_recv_time=100.0 + float(tick))
     assert dh.desire == log.Desire.turnRight or dh.turn_started
-    # Force exit-bearing past completion
+    # Force exit-bearing past completion — but only after the rack is unwinding
+    # (mid-apex |steer|≥90° / high yaw must NOT release).
     dh.turn_heading = math.radians(95.)
     nav = DummyNav("turn", "right", 8.0)
     dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True,
               nav_recv_time=200.0)
+    assert not dh.nav_guided.turn_complete
+    cs.steeringAngleDeg = -25.0  # unwound past the 90° gate
+    dh.turn_heading = math.radians(95.)
+    dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True,
+              nav_recv_time=200.5)
     assert dh.nav_guided.turn_complete
     assert dh.desire == log.Desire.none
 
@@ -1773,6 +1781,64 @@ class TestExitBearingBlinkerConfirmRelease(OpenpilotTestCase):
     assert dh.desire == log.Desire.none
     # TURN_COOLDOWN arms from the started latch when desire clears
     assert dh.turn_cooldown == TURN_COOLDOWN
+
+  def test_mid_apex_exit_bearing_holds_until_unwind(self):
+    """Dec 29 00000061 @ 15:50:18 — under-reported 55° must not release mid-apex.
+
+    Real case: exit_delta=55°, turn_heading=49.1° (≥0.88·55) while yaw≈0.39 rad/s
+    and steer=−208.7° — previously dropped turnRight 0.75 s early. Hold until the
+    car is actually unwinding (|yaw|<0.15 and |steer|<90).
+    """
+    assert TURN_COMPLETE_MAX_YAW_RATE == 0.15
+    assert TURN_COMPLETE_MAX_STEER_DEG == 90.0
+
+    enable_nav_guided(NavGuidedTriggerMode.BLINKER_CONFIRM)
+    Params().put_bool("LaneTurnDesire", True)
+    dh = DesireHelper()
+    dh.nav_guided.enabled = True
+    dh.nav_guided.trigger_mode = NavGuidedTriggerMode.BLINKER_CONFIRM
+    dh.nav_guided.frame = 1
+    dh.lane_turn_controller.enabled = True
+    dh.lane_turn_controller.lane_turn_value = 20.0 * CV.MPH_TO_MS
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+
+    nav = DummyNav("turn", "right", 40.)
+    # Route under-reported the real ~75° as 55° (live polyline geometry)
+    geom = RouteGeometry(
+      valid=True, turn_angle_deg=55.0, abs_turn_angle_deg=55.0,
+      curvature=0.04, exit_bearing_delta_rad=math.radians(55.0),
+      from_route=True, apex_offset_m=0.0,
+    )
+    assert math.radians(49.5) >= EXIT_BEARING_COMPLETE_FRAC * geom.exit_bearing_delta_rad
+
+    # Arm turn desire with blinker held
+    cs = DummyCarState(vEgo=8., rightBlinker=True, steeringAngleDeg=-40.)
+    for _ in range(5):
+      dh.update(cs, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom)
+    assert dh.lane_turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+
+    # Mid-apex snapshot (15:50:18.419 ET): heading past 0.88·55 but still turning hard
+    dh.turn_heading = math.radians(49.5)
+    cs_mid = DummyCarState(vEgo=8., rightBlinker=True, steeringAngleDeg=-208.7)
+    # Device Z-down: +z on right turns → left-positive yaw = -z
+    pose_mid = DummyLivePose(z=+0.39, valid=True)
+    dh.update(cs_mid, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=pose_mid, live_pose_recv_time=100.0, live_pose_now=100.05)
+    assert not dh.nav_guided.turn_complete
+    assert dh.lane_turn_direction == TurnDirection.turnRight
+    assert dh.desire == log.Desire.turnRight
+
+    # Finished / unwinding: low yaw + wheel past 90° → release cleanly
+    dh.turn_heading = math.radians(49.5)
+    cs_done = DummyCarState(vEgo=8., rightBlinker=True, steeringAngleDeg=-25.0)
+    pose_done = DummyLivePose(z=+0.08, valid=True)
+    dh.update(cs_done, True, 0., nav_instruction=nav, nav_fresh=True, nav_geometry=geom,
+              live_pose=pose_done, live_pose_recv_time=100.1, live_pose_now=100.15)
+    assert dh.nav_guided.turn_complete
+    assert dh.nav_guided.completed_turn_direction == TurnDirection.turnRight
+    assert dh.lane_turn_direction == TurnDirection.none
+    assert dh.desire == log.Desire.none
 
   def test_stock_lane_turn_unaffected_when_nav_off(self):
     """LaneTurnController still holds blinker turn when nav-guided is disabled."""
