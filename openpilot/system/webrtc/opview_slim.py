@@ -76,6 +76,10 @@ OPVIEW_FIELDS: dict[str, dict] = {
         "speedLimitLastValid": True, "speedLimitFinalLast": True, "source": True,
       },
       "assist": {"state": True},
+      # Non-intrusive pending speed-limit confirmation (SLF): state/confirm/target/keep for RiView
+      "follow": {
+        "state": True, "target": True, "keep": True, "counter": True, "confirm": True,
+      },
     },
     # Nav-guided telemetry for RiView (older APKs ignore unknown JSON keys cleanly)
     "navGuided": {

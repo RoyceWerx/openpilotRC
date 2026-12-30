@@ -93,6 +93,25 @@ def test_lane_guard_state():
   json.dumps(out)
 
 
+def test_speed_limit_follow_confirm_telemetry():
+  # Non-intrusive pending SLF confirm hook for RiView (state/confirm/target/keep)
+  def build(plan):
+    follow = plan.speedLimit.follow
+    follow.state = "pending"
+    follow.target = 20.1168  # ~45 mph
+    follow.keep = 15.6464   # ~35 mph
+    follow.counter = 3
+    follow.confirm = True
+  out = opview_slim.slim("longitudinalPlanSP", _reader("longitudinalPlanSP", build))
+  follow = out["speedLimit"]["follow"]
+  assert follow["state"] == "pending"
+  assert follow["confirm"] is True
+  assert follow["counter"] == 3
+  assert follow["target"] == 20.117 and follow["keep"] == 15.646
+  assert "assist" in out["speedLimit"] and "resolver" in out["speedLimit"]
+  json.dumps(out)
+
+
 def test_nav_route_is_thinned_and_keeps_its_ends():
   n = 5000
   def build(r):
