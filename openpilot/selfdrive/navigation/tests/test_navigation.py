@@ -648,12 +648,12 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
     self.assertLess(d_via1, WAYPOINT_ARRIVAL_M)
     self.assertGreater(d_via2, WAYPOINT_ARRIVAL_M)
 
-    n = engine.maybe_pop_passed_waypoints()
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertEqual(n, 1)
     self.assertEqual(self.values["NavDestinationWaypoints"], [via2])
 
     # Far from remaining via → no further pop; list persists for reroute
-    n = engine.maybe_pop_passed_waypoints()
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertEqual(n, 0)
     self.assertEqual(self.values["NavDestinationWaypoints"], [via2])
 
@@ -670,7 +670,7 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
 
     # Arrive at last via → list empties and Params key is removed
     engine.last_position = (via2[0], via2[1])
-    n = engine.maybe_pop_passed_waypoints()
+    n = engine.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertEqual(n, 1)
     self.assertNotIn("NavDestinationWaypoints", self.values)
 
@@ -681,7 +681,15 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
     self.values["NavDestinationWaypoints"] = [via]
     engine.last_position = (0.0, 0.0)
     self.assertGreater(haversine_m(0.0, 0.0, via[0], via[1]), WAYPOINT_ARRIVAL_M)
-    self.assertEqual(engine.maybe_pop_passed_waypoints(), 0)
+    self.assertEqual(engine.maybe_pop_passed_waypoints(gps_ok=True), 0)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [via])
+
+  def test_stale_gps_never_pops_waypoint(self):
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    via = [0.0002, 0.0]
+    self.values["NavDestinationWaypoints"] = [via]
+    engine.last_position = (0.0, 0.0)
+    self.assertEqual(engine.maybe_pop_passed_waypoints(gps_ok=False), 0)
     self.assertEqual(self.values["NavDestinationWaypoints"], [via])
 
   def test_missing_or_mismatched_handoff_uses_mapbox(self):

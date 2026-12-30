@@ -92,12 +92,12 @@ class TestPassedWaypointAutoPop(unittest.TestCase):
     self.assertLess(haversine_m(0.0, 0.0, via1[0], via1[1]), WAYPOINT_ARRIVAL_M)
     self.assertGreater(haversine_m(0.0, 0.0, via2[0], via2[1]), WAYPOINT_ARRIVAL_M)
 
-    n = eng.maybe_pop_passed_waypoints()
+    n = eng.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertEqual(n, 1)
     self.assertEqual(values["NavDestinationWaypoints"], [via2])
 
     # Remaining persists (reroute-safe)
-    n = eng.maybe_pop_passed_waypoints()
+    n = eng.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertEqual(n, 0)
     self.assertEqual(values["NavDestinationWaypoints"], [via2])
 
@@ -108,7 +108,7 @@ class TestPassedWaypointAutoPop(unittest.TestCase):
     values["NavDestinationWaypoints"] = [via]
     eng.last_position = (0.0, 0.0)
     self.assertGreater(haversine_m(0.0, 0.0, via[0], via[1]), WAYPOINT_ARRIVAL_M)
-    self.assertEqual(eng.maybe_pop_passed_waypoints(), 0)
+    self.assertEqual(eng.maybe_pop_passed_waypoints(gps_ok=True), 0)
     self.assertEqual(values["NavDestinationWaypoints"], [via])
 
   def test_empty_list_removes_params_key(self):
@@ -117,7 +117,7 @@ class TestPassedWaypointAutoPop(unittest.TestCase):
     via = [0.0002, 0.0]
     values["NavDestinationWaypoints"] = [via]
     eng.last_position = (via[0], via[1])
-    self.assertEqual(eng.maybe_pop_passed_waypoints(), 1)
+    self.assertEqual(eng.maybe_pop_passed_waypoints(gps_ok=True), 1)
     self.assertNotIn("NavDestinationWaypoints", values)
 
   def test_invalid_head_dropped_so_later_stops_progress(self):
@@ -126,9 +126,29 @@ class TestPassedWaypointAutoPop(unittest.TestCase):
     values["NavDestinationWaypoints"] = [[999.0, 0.0], [0.0002, 0.0]]
     eng.last_position = (0.0, 0.0)
     # Invalid head dropped; second via within ~22 m also popped → key removed
-    n = eng.maybe_pop_passed_waypoints()
+    n = eng.maybe_pop_passed_waypoints(gps_ok=True)
     self.assertGreaterEqual(n, 1)
     # After invalid drop, second is within arrival → also popped
+    self.assertNotIn("NavDestinationWaypoints", values)
+
+  def test_stale_or_missing_gps_never_pops_waypoint(self):
+    """Saved last_position alone must not delete a via without a fresh GPS fix."""
+    values: dict = {}
+    eng = self._engine(values)
+    via = [0.0002, 0.0]  # within 50 m of origin
+    values["NavDestinationWaypoints"] = [via]
+    eng.last_position = (0.0, 0.0)  # would pop if gps_ok were True
+
+    # Default gps_ok=False
+    self.assertEqual(eng.maybe_pop_passed_waypoints(), 0)
+    self.assertEqual(values["NavDestinationWaypoints"], [via])
+
+    # Explicit stale/missing GPS
+    self.assertEqual(eng.maybe_pop_passed_waypoints(gps_ok=False), 0)
+    self.assertEqual(values["NavDestinationWaypoints"], [via])
+
+    # Fresh GPS with same position does pop
+    self.assertEqual(eng.maybe_pop_passed_waypoints(gps_ok=True), 1)
     self.assertNotIn("NavDestinationWaypoints", values)
 
 

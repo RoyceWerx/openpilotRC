@@ -239,18 +239,20 @@ class RouteEngine:
     self.sm.update(0)
 
     source = latest_gps_source(self.sm)
-    if source is not None:
+    gps_ok = source is not None
+    if gps_ok:
       gps = self.sm[source]
       self.last_position, self.last_bearing = (gps.longitude, gps.latitude), gps.bearingDeg
       speed = getattr(gps, 'speed', None)
       self._v_ego_ms = float(speed) if speed is not None else self._v_ego_ms
       self.save_last_position(speed)
     # Pop already-passed via stops before any reroute so Mapbox never routes
-    # back to a waypoint the R1S has already driven through.
-    self.maybe_pop_passed_waypoints()
+    # back to a waypoint the R1S has already driven through. Strictly requires
+    # a current GPS fix — never pop from a stale saved last_position alone.
+    self.maybe_pop_passed_waypoints(gps_ok=gps_ok)
     route = self.route
     try:
-      self.recompute_route(gps_ok=source is not None)
+      self.recompute_route(gps_ok=gps_ok)
       self.send_instruction()
     except Exception:
       cloudlog.exception("navd.failed_to_compute")
@@ -258,14 +260,16 @@ class RouteEngine:
     if self.route is not route or self.sm.frame % ROUTE_RESEND_PERIOD == 0:
       self.send_route()
 
-  def maybe_pop_passed_waypoints(self) -> int:
+  def maybe_pop_passed_waypoints(self, gps_ok: bool = False) -> int:
     """Auto-pop head NavDestinationWaypoints within WAYPOINT_ARRIVAL_M of ego.
 
-    Remaining vias stay in Params across off-route reroutes. When the list is
-    empty the key is removed. Invalid head entries are dropped so a bad via
-    cannot block later stops. Returns the number of entries removed.
+    Requires a fresh GPS fix this tick (`gps_ok=True`). A stale/saved
+    `last_position` alone must never delete a via. Remaining vias stay in
+    Params across off-route reroutes. When the list is empty the key is
+    removed. Invalid head entries are dropped so a bad via cannot block later
+    stops. Returns the number of entries removed.
     """
-    if self.last_position is None:
+    if not gps_ok or self.last_position is None:
       return 0
     via = self.params.get("NavDestinationWaypoints")
     if not isinstance(via, list) or not via:

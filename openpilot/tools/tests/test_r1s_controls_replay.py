@@ -13,9 +13,11 @@ from openpilot.tools.r1s_controls_replay import (
   ControlsReplayEngine,
   ReplayFrame,
   SafetyScorecard,
+  discover_rlogs,
   evaluate_gates,
   format_scorecard,
-  discover_rlogs,
+  main as replay_main,
+  turn_desire_is_none,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_feel.cutin_anticipation import (
   TrackSnapshot,
@@ -61,13 +63,67 @@ def test_scorecard_add_and_summary_json_roundtrip(tmp_path: Path):
 
 
 def test_format_scorecard_pass_fail_labels():
+  # Empty corpus must show FAIL (never false-PASS on 0 frames)
   sc = SafetyScorecard()
+  text = format_scorecard(sc)
+  assert "FAIL" in text
+  assert "empty_corpus" in text
+
+  sc = SafetyScorecard(frames=10, segments=1)
   text = format_scorecard(sc)
   assert "PASS" in text
   sc.aeb_weaken = 3
   text = format_scorecard(sc)
   assert "FAIL" in text
   assert "aeb_weaken: 3" in text
+
+
+def test_empty_corpus_is_not_successful_run():
+  sc = SafetyScorecard()
+  assert sc.passed is True  # gates alone are clean
+  assert sc.is_successful_run() is False
+  assert sc.summary()["passed"] is False
+
+  sc2 = SafetyScorecard(frames=100, segments=0, segments_skipped=46)
+  assert sc2.is_successful_run() is False
+
+  sc3 = SafetyScorecard(frames=0, segments=1)
+  assert sc3.is_successful_run() is False
+
+
+def test_zero_frame_replay_main_exits_nonzero(tmp_path: Path):
+  """CLI must exit 1 when LogReader/corpus yields 0 planner frames."""
+  empty = tmp_path / "empty_corpus"
+  empty.mkdir()
+  rc = replay_main([str(empty)])
+  assert rc == 1
+
+
+def test_turn_desire_none_treats_numeric_zero_as_inactive():
+  """TurnDirection.none is capnp enum value 0 — must not count as an active desire."""
+  assert turn_desire_is_none(None)
+  assert turn_desire_is_none(0)
+  assert turn_desire_is_none("0")
+  assert turn_desire_is_none("none")
+  assert turn_desire_is_none("None")
+  assert turn_desire_is_none("")
+  assert turn_desire_is_none(type("E", (), {"name": "none"})())
+  assert not turn_desire_is_none(1)
+  assert not turn_desire_is_none("turnRight")
+  assert not turn_desire_is_none(type("E", (), {"name": "turnLeft"})())
+
+
+def test_roundabout_numeric_none_does_not_fail_gate():
+  """Injected TurnDirection.none as int 0 must not increment roundabout_turn_desire."""
+  eng = ControlsReplayEngine(dt=0.05)
+  sc = SafetyScorecard()
+  for _ in range(5):
+    eng.process_frame(ReplayFrame(
+      v_ego=8.0, gear="drive", long_enabled=True, long_active=True,
+      planned_accel=-0.3, nav_type="roundabout", nav_modifier="right",
+      nav_distance=25.0, nav_fresh=True, injected_turn_desire=0,
+    ), sc)
+  assert sc.roundabout_turn_desire == 0
 
 
 def _standstill_drive(**kw) -> ReplayFrame:

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import (
+  CLOSE_LEAD_M,
+  CLOSE_LEAD_REARM_M,
   CREEP_ACCEL_MAX,
   CREEP_ACCEL_TARGET,
   GAP_OPENING_DEBOUNCE_S,
@@ -457,3 +459,35 @@ def test_immediate_disarm_brake_park_close_lead_still_zero_delay():
             planner_should_stop=False)
   assert al.state == ArmedLaunchState.IDLE
   assert not al.hold_stop
+
+
+def test_close_lead_rearm_hysteresis_6_0_vs_6_5():
+  """Disarm at dRel < 6.0; do not re-arm until dRel >= 6.5 (radar jitter band)."""
+  assert CLOSE_LEAD_REARM_M == CLOSE_LEAD_M + 0.5
+  dt = 0.05
+  al = ArmedLaunch()
+  # Arm with a comfortable gap
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=12.0, v=0.0),
+            planner_should_stop=True)
+  assert al.armed
+
+  # Immediate disarm when lead dips under 6.0 m
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=5.9, v=0.0),
+            planner_should_stop=True)
+  assert al.state == ArmedLaunchState.IDLE
+
+  # Jitter back into the (6.0, 6.5) band — must NOT re-arm
+  for d in (6.0, 6.1, 6.2, 6.4, 6.49):
+    al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+              nav_route_active=True, nav_stale=False, lead=_lead(d=d, v=0.0),
+              planner_should_stop=True)
+    assert al.state == ArmedLaunchState.IDLE, f"must stay disarmed at dRel={d}"
+
+  # Clear the hysteresis band → re-arm allowed
+  al.update(_cs(), dt=dt, long_enabled=True, long_override=False,
+            nav_route_active=True, nav_stale=False, lead=_lead(d=6.5, v=0.0),
+            planner_should_stop=True)
+  assert al.state == ArmedLaunchState.ARMED
+  assert al.armed and al.hold_stop

@@ -35,6 +35,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable
 
+# Ensure repo root is importable when launched as a bare script (no PYTHONPATH).
+# openpilot/tools/r1s_controls_replay.py → parents[2] == repository root.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+  sys.path.insert(0, str(_REPO_ROOT))
+
 from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import (
   ArmedLaunch,
   lead_pulling_away,
@@ -56,6 +62,8 @@ DT_MDL = 0.05
 HARD_BRAKE_ACCEL = -1.5          # m/s² — planned at/below this must never be raised
 MAX_COMFORT_STEP_EXTRA = 0.3     # m/s² beyond logged plan's inter-frame step
 LEAD_MOVING_AWAY_M = 0.5         # m/s
+# navInstruction older than this is treated as stale (nav_fresh=False)
+NAV_FRESH_S = 2.0
 
 # Mirror nav_guided.helpers._ROUNDABOUT_TYPES (avoid importing nav_guided package —
 # its __init__ pulls cereal/msgq which needs a built native stack).
@@ -66,15 +74,50 @@ _ROUNDABOUT_TYPES = frozenset({
   "exit roundabout",
 })
 
+# Cache NavGuidedDesire import once — retrying per roundabout frame costs ~50 s
+# on a 46-segment corpus when cereal/msgq is unavailable.
+_NavGuidedDesireCls: Any | None = None
+_NavGuidedDesireImportError: BaseException | None = None
+_nav_desire_import_attempted = False
+
 
 def is_roundabout_maneuver(nav_type: str) -> bool:
   return str(nav_type or "").strip().lower() in _ROUNDABOUT_TYPES
 
 
+def turn_desire_is_none(turn: Any) -> bool:
+  """True for no turn desire: None, '', 'none', TurnDirection.none, or int 0.
+
+  Capnp enum `.none` is numeric 0; ``str(0) == "0"`` must NOT count as active.
+  """
+  if turn is None:
+    return True
+  name = getattr(turn, "name", None)
+  if isinstance(name, str):
+    return name.strip().lower() in ("none", "")
+  if isinstance(turn, str):
+    return turn.strip().lower() in ("none", "", "0")
+  try:
+    return int(turn) == 0
+  except (TypeError, ValueError):
+    return str(turn).strip().lower() in ("none", "", "0")
+
+
 def _load_nav_guided_desire():
-  """Lazy import — NavGuidedDesire pulls Params/cereal; keep scorecard import-light."""
-  from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
-  return NavGuidedDesire
+  """Import NavGuidedDesire once; subsequent calls reuse the cached result/error."""
+  global _NavGuidedDesireCls, _NavGuidedDesireImportError, _nav_desire_import_attempted
+  if _nav_desire_import_attempted:
+    if _NavGuidedDesireImportError is not None:
+      raise _NavGuidedDesireImportError
+    return _NavGuidedDesireCls
+  _nav_desire_import_attempted = True
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.desire import NavGuidedDesire
+    _NavGuidedDesireCls = NavGuidedDesire
+    return NavGuidedDesire
+  except Exception as e:
+    _NavGuidedDesireImportError = e
+    raise
 
 
 # ---------------------------------------------------------------------------
@@ -121,11 +164,23 @@ class SafetyScorecard:
 
   @property
   def passed(self) -> bool:
+    """True when every hard gate counter is zero (ignores empty-corpus)."""
     return all(self.gate_counts[n] == 0 for n in GATE_NAMES)
+
+  def is_successful_run(self) -> bool:
+    """Corpus CLI success: ≥1 segment, ≥1 planner frame, and all gates zero.
+
+    An empty / fully-skipped corpus (e.g. LogReader ImportError) must NEVER
+    report PASS — that was a false-green on the Dec 29 46-segment run.
+    """
+    if self.segments <= 0 or self.frames <= 0:
+      return False
+    return self.passed
 
   def summary(self) -> dict[str, Any]:
     return {
-      "passed": self.passed,
+      "passed": self.is_successful_run(),
+      "gates_ok": self.passed,
       "gates": self.gate_counts,
       "frames": self.frames,
       "segments": self.segments,
@@ -262,6 +317,8 @@ class ControlsReplayEngine:
     self.glide = StoppedLeadGlide(dt=self.dt)
     self.cutin = CutInAnticipation(dt=self.dt)
     self.desire = None  # constructed lazily on first nav frame
+    self._desire_unavailable = False
+    self._desire_fallback_noted = False
     self._prev_plan_a: float | None = None
     self._prev_out_a: float | None = None
     self._prev_armed = False
@@ -274,6 +331,8 @@ class ControlsReplayEngine:
     self.glide.reset()
     self.cutin.reset()
     self.desire = None
+    self._desire_unavailable = False
+    self._desire_fallback_noted = False
     self._prev_plan_a = None
     self._prev_out_a = None
     self._prev_armed = False
@@ -377,27 +436,25 @@ class ControlsReplayEngine:
 
     # --- Nav guided desire (roundabouts must never fire turn desire) ---
     if is_roundabout_maneuver(fr.nav_type) or fr.injected_turn_desire is not None:
-      turn_name = "none"
+      turn = None
       if fr.injected_turn_desire is not None:
-        turn_name = str(fr.injected_turn_desire)
+        turn = fr.injected_turn_desire
       else:
         nav = _nav_from_frame(fr)
-        if nav is not None:
+        if nav is not None and not getattr(self, "_desire_unavailable", False):
           try:
             if self.desire is None:
               self.desire = _load_nav_guided_desire()()
             self.desire.update(CS, True, nav, nav_fresh=fr.nav_fresh)
             turn = getattr(self.desire, "turn_direction", None)
-            turn_name = getattr(turn, "name", str(turn)) if turn is not None else "none"
           except Exception as e:
-            # Without cereal/Params, fall back to the known-correct invariant
-            # (roundabouts are slowdown-only). Real device / CI with full deps
-            # exercises the live NavGuidedDesire path above.
+            # Cache failure once — never retry import/construct per frame.
+            self._desire_unavailable = True
             if not getattr(self, "_desire_fallback_noted", False):
               score.notes.append(f"nav_desire_fallback: {e}")
               self._desire_fallback_noted = True
-            turn_name = "none"
-      if is_roundabout_maneuver(fr.nav_type) and turn_name not in ("none", "None", ""):
+            turn = None
+      if is_roundabout_maneuver(fr.nav_type) and not turn_desire_is_none(turn):
         score.roundabout_turn_desire += 1
 
     self._prev_plan_a = fr.planned_accel
@@ -486,11 +543,18 @@ def frames_from_rlog(path: str | Path, *, dt: float = DT_MDL) -> tuple[list[Repl
   nav_type = ""
   nav_modifier = ""
   nav_distance = 1e9
-  nav_fresh = False
+  nav_last_mono: float | None = None
+  nav_event_valid = False
   resume_pressed = False
   t0: float | None = None
   n_events = 0
   truncated = False
+
+  def _nav_fresh_at(mono_s: float) -> bool:
+    """True only while the last valid navInstruction is younger than NAV_FRESH_S."""
+    if not nav_event_valid or nav_last_mono is None:
+      return False
+    return (mono_s - nav_last_mono) <= NAV_FRESH_S
 
   try:
     for msg in lr:
@@ -565,7 +629,7 @@ def frames_from_rlog(path: str | Path, *, dt: float = DT_MDL) -> tuple[list[Repl
             nav_type=nav_type,
             nav_modifier=nav_modifier,
             nav_distance=nav_distance,
-            nav_fresh=nav_fresh,
+            nav_fresh=_nav_fresh_at(mono),
             left_blinker=bool(CS.leftBlinker),
             right_blinker=bool(CS.rightBlinker),
             resume_pressed=resume_pressed,
@@ -595,11 +659,20 @@ def frames_from_rlog(path: str | Path, *, dt: float = DT_MDL) -> tuple[list[Repl
             except (TypeError, ValueError):
               continue
         elif which == "navInstruction":
-          ni = msg.navInstruction
-          nav_type = str(getattr(ni, "maneuverType", "") or "")
-          nav_modifier = str(getattr(ni, "maneuverModifier", "") or "")
-          nav_distance = float(getattr(ni, "maneuverDistance", 1e9) or 1e9)
-          nav_fresh = True
+          # Expire freshness on invalid events; otherwise stamp receive time.
+          try:
+            event_valid = bool(getattr(msg, "valid", True))
+          except Exception:
+            event_valid = True
+          if not event_valid:
+            nav_event_valid = False
+          else:
+            ni = msg.navInstruction
+            nav_type = str(getattr(ni, "maneuverType", "") or "")
+            nav_modifier = str(getattr(ni, "maneuverModifier", "") or "")
+            nav_distance = float(getattr(ni, "maneuverDistance", 1e9) or 1e9)
+            nav_last_mono = mono
+            nav_event_valid = True
       except Exception:
         # Skip malformed individual events (truncated trailing frame mid-decode)
         truncated = True
@@ -651,11 +724,13 @@ def replay_corpus(root: str | Path, *, dt: float = DT_MDL) -> SafetyScorecard:
 # ---------------------------------------------------------------------------
 
 def format_scorecard(score: SafetyScorecard) -> str:
-  status = "PASS" if score.passed else "FAIL"
+  status = "PASS" if score.is_successful_run() else "FAIL"
   lines = [
     f"R1S Controls Replay Safety Scorecard: {status}",
     f"  segments={score.segments}  skipped={score.segments_skipped}  frames={score.frames}",
   ]
+  if score.segments <= 0 or score.frames <= 0:
+    lines.append("  [FAIL] empty_corpus: need ≥1 segment and ≥1 planner frame")
   for name in GATE_NAMES:
     n = score.gate_counts[name]
     mark = "OK" if n == 0 else "FAIL"
@@ -696,7 +771,8 @@ def main(argv: list[str] | None = None) -> int:
     Path(args.json_out).write_text(json.dumps(payload, indent=2, default=str) + "\n")
     print(f"  wrote {args.json_out}")
 
-  return 0 if score.passed else 1
+  # Exit 1 on gate failures OR empty/fully-skipped corpus (never false-PASS)
+  return 0 if score.is_successful_run() else 1
 
 
 if __name__ == "__main__":

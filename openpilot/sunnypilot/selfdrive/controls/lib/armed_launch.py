@@ -43,6 +43,7 @@ STANDSTILL_SPEED_M = 0.3       # match drive_helpers.should_stop / longcontrol
 GAS_TAP_MAX_S = 0.6
 LAUNCH_DONE_SPEED_M = 1.0      # leave launching once rolling
 CLOSE_LEAD_M = 6.0             # disarm if a stopped lead is this close
+CLOSE_LEAD_REARM_M = 6.5       # require this far to re-arm (0.5 m hysteresis)
 CLOSE_LEAD_SPEED_M = 0.5       # lead considered stopped below this
 # Lead considered "pulling away" / traffic flowing again
 LEAD_PULLING_AWAY_M = 0.5      # m/s absolute
@@ -124,12 +125,19 @@ def _lead_fields(lead: Any | None) -> tuple[bool, float, float] | None:
     return None
 
 
-def _close_stopped_lead(lead: Any | None) -> bool:
+def _close_stopped_lead(lead: Any | None, *, for_rearm: bool = False) -> bool:
+  """True when a stopped lead is inside the close-lead threshold.
+
+  - Disarm path (`for_rearm=False`): dRel < CLOSE_LEAD_M (6.0) — immediate.
+  - Re-arm path (`for_rearm=True`): dRel < CLOSE_LEAD_REARM_M (6.5) so radar
+    jitter around 6.0 m cannot blink launchArmed after a brief dip under 6.0.
+  """
   fields = _lead_fields(lead)
   if fields is None:
     return False
   _, d, v = fields
-  return d < CLOSE_LEAD_M and abs(v) < CLOSE_LEAD_SPEED_M
+  threshold = CLOSE_LEAD_REARM_M if for_rearm else CLOSE_LEAD_M
+  return d < threshold and abs(v) < CLOSE_LEAD_SPEED_M
 
 
 def lead_pulling_away(lead: Any | None) -> bool:
@@ -289,7 +297,9 @@ class ArmedLaunch:
     v_ego = float(getattr(CS, "vEgo", 0.0) or 0.0)
     standstill = bool(getattr(CS, "standstill", False)) or abs(v_ego) < STANDSTILL_SPEED_M
     brake = bool(getattr(CS, "brakePressed", False))
-    close_lead = _close_stopped_lead(lead)
+    # Disarm immediately below 6.0 m; block re-arm until lead is ≥ 6.5 m away.
+    close_lead_disarm = _close_stopped_lead(lead, for_rearm=False)
+    close_lead_block_arm = _close_stopped_lead(lead, for_rearm=True)
     moving_lead = lead_pulling_away(lead)
     gas = bool(getattr(CS, "gasPressed", False))
     # Advance gap-opening debounce every planner tick so apply_to_plan sees a
@@ -319,7 +329,7 @@ class ArmedLaunch:
       or not long_enabled
       or nav_stale
       or not nav_route_active
-      or close_lead
+      or close_lead_disarm
     )
 
     if self.state == ArmedLaunchState.IDLE:
@@ -329,9 +339,10 @@ class ArmedLaunch:
       self.creep_accel = 0.0
       # Arm only when stopped in Drive with a live route — never on destination alone.
       # Skip arming when a lead is already pulling away (normal stop-and-go).
+      # Re-arm requires dRel >= CLOSE_LEAD_REARM_M so 6.0 m radar jitter cannot blink.
       if (long_enabled and not long_override and in_drive and not in_park
           and standstill and nav_route_active and not nav_stale and not brake
-          and not close_lead and not moving_lead and genuine_stop):
+          and not close_lead_block_arm and not moving_lead and genuine_stop):
         self.state = ArmedLaunchState.ARMED
         self.armed = True
         self.hold_stop = True
