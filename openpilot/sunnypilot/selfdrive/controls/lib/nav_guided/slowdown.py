@@ -520,10 +520,15 @@ class NavGuidedSlowdown:
       primary_text=getattr(ni, "maneuverPrimaryText", ""),
     )
     if not maneuver.valid:
-      if self._begin_or_continue_release(v_ego, v_cruise):
+      # Always clear stale maneuver/distance tracker — even mid-release — so a
+      # same-key follow-up (e.g. next "Turn left" at 34.9 m) re-anchors cleanly
+      # instead of rate-limiting from a leftover ~0 m estimate (desire parity).
+      # Preserve the jerk-limited release ramp itself (vTarget/aTarget/HUD).
+      releasing = self._begin_or_continue_release(v_ego, v_cruise)
+      self._reset_tracking()
+      if releasing:
         return
       self._reset_output()
-      self._reset_tracking()
       return
 
     if self._maneuver_key != maneuver.key:

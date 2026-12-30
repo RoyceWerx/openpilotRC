@@ -28,6 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLan
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.distance import (
   DeadReckonedDistance,
+  REANCHOR_MAX_STEP_M,
   REANCHOR_REROUTE_JUMP_M,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.helpers import (
@@ -2797,3 +2798,120 @@ class TestDec29RerouteHold(OpenpilotTestCase):
     assert not d._suppressed
     assert not d._exit_lc_done
     assert not d._in_desire_window
+
+
+class TestDec29NegativeDistanceReanchor(OpenpilotTestCase):
+  """Reproduce route 00000063 Dec 29 21:53:57 ET slowdown sawtooth.
+
+  Live rlog: passed "Turn left" went to negative maneuverDistance (-3.8 m,
+  -13.6 m) while the release ramp was still running. Slowdown kept the stale
+  ~0 m estimate + same maneuver key; the next generic "Turn left" at 34.9 m
+  (< REANCHOR_REROUTE_JUMP_M) was rate-limited to +8 m/tick → 59-frame sawtooth.
+  Desire already resets on invalid and tracked 34.9 m correctly.
+  """
+
+  def test_negative_distance_during_release_reanchors_same_key_followup(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    # Above TURN_TARGET_SPEED so slowdown arms; mirrors city approach into the turn
+    v = 22.0 * CV.MPH_TO_MS
+    v_cruise = 30.0
+    cs = DummyCarState(vEgo=v)
+    now = 100.0
+    recv = 100.0
+    primary = "Turn left"  # generic banner text — key unchanged across follow-up
+
+    # Active "Turn left" near apex
+    sm = FakeSM(
+      DummyNav("turn", "left", 15.0, maneuverPrimaryText=primary),
+      recv_time=recv, car_state=cs,
+    )
+    ctrl.frame = 1
+    ctrl.update(sm, True, False, v, -0.4, v_cruise, now=now)
+    assert ctrl.is_active
+    assert ctrl._maneuver_key is not None
+    assert ctrl._distance.estimated is not None
+    assert abs(ctrl._distance.estimated - 15.0) < 1e-3
+
+    # 1 Hz countdown with 20 Hz coasting between ticks → estimate reaches 0 m
+    for dist in (8.0, 2.0, 0.0):
+      for _ in range(19):
+        now += DT_MDL
+        ctrl.frame += 1
+        ctrl.update(sm, True, False, v, -0.2, v_cruise, now=now)
+      recv += 1.0
+      now += DT_MDL
+      ctrl.frame += 1
+      sm = FakeSM(
+        DummyNav("turn", "left", dist, maneuverPrimaryText=primary),
+        recv_time=recv, car_state=cs,
+      )
+      ctrl.update(sm, True, False, v, -0.2, v_cruise, now=now)
+
+    assert ctrl.is_active or ctrl._releasing
+    assert ctrl._distance.estimated is not None
+    assert abs(ctrl._distance.estimated - 0.0) < 1e-3
+    stale_key = ctrl._maneuver_key
+    assert stale_key is not None
+
+    # Negative maneuverDistance → invalid while release ramp is still running
+    release_vs: list[float] = []
+    for neg in (-3.8, -13.6):
+      recv += 1.0
+      now += 1.0
+      ctrl.frame += 1
+      sm_neg = FakeSM(
+        DummyNav("turn", "left", neg, maneuverPrimaryText=primary),
+        recv_time=recv, car_state=cs,
+      )
+      ctrl.update(sm_neg, True, False, v, 0.0, v_cruise, now=now)
+      # Soft release must continue (no abrupt vTarget/aTarget snap)
+      assert ctrl._releasing
+      assert ctrl.output_v_target != V_CRUISE_UNSET
+      release_vs.append(ctrl.output_v_target)
+      assert 0.0 < ctrl.output_a_target <= RELEASE_ACCEL + 1e-6
+      # HUD cleared during release (PR #12)
+      assert ctrl.maneuver_kind == 0
+      assert ctrl.maneuver_direction == 0
+      assert ctrl.maneuver_distance == 0.0
+      # Tracker must be cleared mid-release (desire parity) — no stale 0 m / key
+      assert ctrl._maneuver_key is None
+      assert ctrl._distance.estimated is None
+
+    assert len(release_vs) == 2
+    # Monotonic ease-out toward cruise across negative-distance frames
+    assert release_vs[-1] >= release_vs[0] - 1e-6
+
+    # Same generic "Turn left" arrives 34.9 m ahead (< 40 m reroute snap threshold)
+    assert 34.9 < REANCHOR_REROUTE_JUMP_M
+    recv += 1.0
+    now += 1.0
+    ctrl.frame += 1
+    sm_new = FakeSM(
+      DummyNav("turn", "left", 34.9, maneuverPrimaryText=primary),
+      recv_time=recv, car_state=cs,
+    )
+    ctrl.update(sm_new, True, False, v, 0.0, v_cruise, now=now)
+
+    est = ctrl._distance.estimated
+    assert est is not None
+    # Immediate re-anchor at ~34.9 m — NOT the old 8 m/tick sawtooth from stale 0 m
+    assert abs(est - 34.9) < 1e-3
+    assert est > REANCHOR_MAX_STEP_M + 1.0  # must not be stuck near +8 m
+    assert not ctrl._distance.did_reroute_jump  # < 40 m; snap via fresh tracker
+    # Same key identity as the prior turn, but acquired fresh after the reset
+    assert ctrl._maneuver_key == stale_key
+
+    # Desire (already resets on invalid) must also track 34.9 m
+    d = NavGuidedDesire()
+    d.enabled = True
+    d.frame = 1
+    d.update(cs, True, DummyNav("turn", "left", 0.0, maneuverPrimaryText=primary),
+             nav_fresh=True, nav_recv_time=1.0)
+    d.update(cs, True, DummyNav("turn", "left", -3.8, maneuverPrimaryText=primary),
+             nav_fresh=True, nav_recv_time=2.0)
+    assert d._maneuver_key is None
+    d.update(cs, True, DummyNav("turn", "left", 34.9, maneuverPrimaryText=primary),
+             nav_fresh=True, nav_recv_time=3.0)
+    assert abs((d.estimated_distance or -1.0) - 34.9) < 1e-3
