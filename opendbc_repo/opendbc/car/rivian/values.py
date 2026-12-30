@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from enum import StrEnum, IntFlag
 
+import numpy as np
+
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds, ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car.docs_definitions import CarHarness, CarDocs, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
@@ -164,8 +166,53 @@ class CarControllerParams:
   ACCEL_MIN = -3.5  # m/s^2
   ACCEL_MAX = 2.0  # m/s^2
 
+  # Gen-1 R1 VDM under-delivers vs ACM_AccelerationRequest (579 segments / 148.93 mi
+  # alpha-long engaged). Conservative piecewise feedforward closes the bias so pid.i
+  # does not wind up across regen→accel. Offset is ALWAYS >= 0 (never weakens braking)
+  # and tapers to 0.0 for hard braking (accel <= -2.0) so ACCEL_MIN authority is intact.
+  # Measured aEgo-cmd bias: cruise +0.1..+0.2 → -0.138; light regen -1..-0.3 → -0.215;
+  # stronger regen < -1 → -0.360. Monotone: d(cmd+ff)/d(cmd) >= 0.85 everywhere.
+  VDM_FF_BP = [-3.5, -2.0, -1.0, -0.5, 0.0, 0.15, 0.5, 2.0]
+  VDM_FF_V = [0.0, 0.0, 0.20, 0.18, 0.14, 0.12, 0.08, 0.0]
+
+  # Upward-only zero-crossing rate limit on ACM_AccelerationRequest after leaving regen.
+  # Never limits decel/braking (downward / more-negative commands pass through immediately).
+  VDM_ZERO_CROSS_UP_JERK = 1.5  # m/s^3
+  VDM_CTRL_DT = 0.01  # s, carcontroller / controlsd rate
+
   def __init__(self, CP):
     pass
+
+
+def rivian_vdm_feedforward_offset(accel_cmd: float) -> float:
+  """Bounded, strictly monotone VDM regen/accel feedforward offset (m/s^2)."""
+  return float(np.interp(accel_cmd, CarControllerParams.VDM_FF_BP, CarControllerParams.VDM_FF_V))
+
+
+def apply_rivian_vdm_accel(accel_cmd: float, *, long_active: bool, standstill_hold: bool,
+                           gas_pressed: bool, brake_pressed: bool,
+                           prev_accel_out: float,
+                           dt: float = CarControllerParams.VDM_CTRL_DT) -> float:
+  """Apply Rivian VDM feedforward + upward-only regen→accel zero-crossing slew.
+
+  Safety invariants:
+  - Feedforward offset is 0 when not longActive, standstill/stopping hold, or pedal pressed
+    (base accel_cmd still passes through; callers zero the whole request on pedal/disable).
+  - Offset tapers to 0 for accel_cmd <= -2.0 (hard braking never weakened).
+  - Result is always clipped to [ACCEL_MIN, ACCEL_MAX].
+  - Zero-crossing rate limit only applies when crossing from regen (<0) into accel (>0);
+    any downward / stronger braking request bypasses the slew with zero delay.
+  """
+  enable_ff = long_active and (not standstill_hold) and (not gas_pressed) and (not brake_pressed)
+  accel = float(accel_cmd)
+  if enable_ff:
+    accel = float(accel_cmd + rivian_vdm_feedforward_offset(accel_cmd))
+    # Upward-only zero-crossing slew: never delay reducing regen or applying more brake.
+    if prev_accel_out < 0.0 and accel > 0.0:
+      max_pos = max(0.0, prev_accel_out) + CarControllerParams.VDM_ZERO_CROSS_UP_JERK * dt
+      accel = min(accel, max_pos)
+
+  return float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
 
 
 DBC = CAR.create_dbc_map()

@@ -6,11 +6,12 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.rivian.ext_controller import ExternalController, get_safety_CP  # noqa: F401
 from opendbc.car.rivian.riviancan import create_angle_steering, create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status, \
                                          create_acm_status
-from opendbc.car.rivian.values import CarControllerParams, RivianFlags
+from opendbc.car.rivian.values import CarControllerParams, RivianFlags, apply_rivian_vdm_accel
 
 from opendbc.sunnypilot.car.rivian.mads import MadsCarController
 
 GearShifter = structs.CarState.GearShifter
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 ACM_ENGAGE_TIMEOUT_FRAMES = 50  # the stock ACM takes an ACC press within ~30 ms, after 0.5 s it declined
 ACM_MIN_ENGAGE_SPEED = 20 * CV.MPH_TO_MS  # the ACM refuses ACC below this without a lead
@@ -24,6 +25,7 @@ class CarController(CarControllerBase, MadsCarController):
 
     self.cancel_frames = 0
     self.long_cmd_counter = 0
+    self.accel_cmd_last = 0.0
     # set by card: False while selfdrived has a NO_ENTRY event (openpilot would refuse to engage)
     self.openpilot_engageable = True
     # why an ACC press did nothing, for card to show: 'blocked' (hidden from the ACM), 'notReady' or 'lowSpeed' (ACM declined)
@@ -82,7 +84,22 @@ class CarController(CarControllerBase, MadsCarController):
       long_enabled = CC.enabled and CS.out.cruiseState.enabled
       # the panda blocks accel the moment a pedal is pressed, zero it then too instead of when carControl catches up
       pedal = CS.out.gasPressed or CS.out.brakePressed
-      accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)) if long_enabled and not pedal else 0.0
+      if long_enabled and not pedal:
+        accel_cmd = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
+        # Standstill / stopping hold and inactive long: keep base request, but never add VDM FF
+        standstill_hold = bool(CS.out.standstill or CS.out.cruiseState.standstill or
+                               actuators.longControlState == LongCtrlState.stopping)
+        accel = apply_rivian_vdm_accel(
+          accel_cmd,
+          long_active=bool(CC.longActive),
+          standstill_hold=standstill_hold,
+          gas_pressed=bool(CS.out.gasPressed),
+          brake_pressed=bool(CS.out.brakePressed),
+          prev_accel_out=self.accel_cmd_last,
+        )
+      else:
+        accel = 0.0
+      self.accel_cmd_last = accel
       self.long_cmd_counter += 1
       can_sends.append(create_longitudinal(self.packer, self.long_cmd_counter, accel, long_enabled))
 
