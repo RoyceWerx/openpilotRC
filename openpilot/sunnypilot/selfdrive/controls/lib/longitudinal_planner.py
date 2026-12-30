@@ -5,6 +5,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import time
+
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
@@ -16,7 +18,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAle
 from openpilot.sunnypilot.selfdrive.controls.lib.follow_buffer import FollowBuffer
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.scc_vision_exit import SccVisionExitRelease
-from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import CREEP_ACCEL_MAX, ArmedLaunch
+from openpilot.sunnypilot.selfdrive.controls.lib.armed_launch import ArmedLaunch
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import NavGuidedSlowdown
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_follow import SpeedLimitFollow
@@ -58,7 +60,14 @@ class LongitudinalPlannerSP:
     self.stop_hold = StopHold()
     self.follow_buffer = FollowBuffer()
     self._armed_launch_hold = False
+    self._armed_launch_lead = None
+    # Stashed in update_targets; ArmedLaunch.update runs in apply_armed_launch with
+    # this frame's planner should_stop (R1S alpha long: cruiseState.standstill is always False).
+    self._armed_launch_ctx: dict | None = None
     self._params = Params()
+    # Throttle Params disk reads — never hit NavDestination at 20 Hz
+    self._nav_dest_cached = False
+    self._nav_dest_checked_at = 0.0
     # Soft-release when SCC-Vision hands longitudinalPlan back to cruise/MPC
     self.scc_vision_exit = SccVisionExitRelease()
 
@@ -74,17 +83,39 @@ class LongitudinalPlannerSP:
       should_stop = True
     self.stop_hold.update(should_stop)
 
+  def _nav_destination_cached(self) -> bool:
+    """Params NavDestination at <= 1 Hz (planner loop must stay zero-I/O at 20 Hz)."""
+    now = time.monotonic()
+    if now - self._nav_dest_checked_at >= 1.0:
+      self._nav_dest_cached = self._params.get("NavDestination") is not None
+      self._nav_dest_checked_at = now
+    return bool(self._nav_dest_cached)
+
   def apply_armed_launch(self, a_target: float, should_stop: bool) -> tuple[float, bool]:
-    """Apply Level-2 armed-launch hold / capped creep to planner outputs."""
-    if self.armed_launch.hold_stop:
-      return float(min(a_target, 0.0)), True
-    if self.armed_launch.launching:
-      creep = float(min(CREEP_ACCEL_MAX, self.armed_launch.creep_accel))
-      # Never exceed creep cap while launching; never suppress stronger braking
-      if a_target < 0.0:
-        return float(a_target), False
-      return float(min(max(a_target, creep), CREEP_ACCEL_MAX)), False
-    return float(a_target), bool(should_stop)
+    """Apply Level-2 armed-launch hold / capped creep to planner outputs.
+
+    Runs ArmedLaunch.update here (not in update_targets) so we can pass this
+    frame's planner should_stop. On R1S alpha longitudinal, cruiseState.standstill
+    is always False — arming must key off planner_should_stop.
+    """
+    ctx = self._armed_launch_ctx
+    if ctx is not None:
+      self.armed_launch.update(
+        ctx["CS"],
+        dt=ctx["dt"],
+        long_enabled=ctx["long_enabled"],
+        long_override=ctx["long_override"],
+        nav_route_active=ctx["nav_route_active"],
+        nav_stale=ctx["nav_stale"],
+        lead=ctx["lead"],
+        planner_should_stop=bool(should_stop),
+        cruise_standstill=ctx["cruise_standstill"],
+      )
+    a_out, stop_out = self.armed_launch.apply_to_plan(
+      a_target, should_stop, lead=self._armed_launch_lead,
+    )
+    self._armed_launch_hold = bool(self.armed_launch.hold_stop)
+    return a_out, stop_out
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -123,18 +154,28 @@ class LongitudinalPlannerSP:
     except Exception:
       nav_seen = False
     nav_stale = str(getattr(self.nav_guided, "block_reason", "") or "") == "stale_nav"
-    has_dest = self._params.get("NavDestination") is not None
-    nav_route_active = bool(has_dest or nav_seen)
+    # Prefer live navInstruction; fall back to <=1 Hz Params cache (never 20 Hz disk I/O)
+    nav_route_active = bool(nav_seen or self._nav_destination_cached())
     lead = None
     try:
       lead = sm['radarState'].leadOne
     except Exception:
       lead = None
-    self.armed_launch.update(
-      CS, dt=DT_MDL, long_enabled=long_enabled, long_override=long_override,
-      nav_route_active=nav_route_active and not nav_stale, nav_stale=nav_stale, lead=lead,
-    )
-    self._armed_launch_hold = bool(self.armed_launch.hold_stop)
+    self._armed_launch_lead = lead
+    cruise = getattr(CS, "cruiseState", None)
+    cruise_standstill = bool(getattr(cruise, "standstill", False)) if cruise is not None else False
+    # Defer ArmedLaunch.update to apply_armed_launch so planner_should_stop is this frame's value.
+    # Still pass cruise_standstill (PCM cars) alongside planner_should_stop (R1S alpha long).
+    self._armed_launch_ctx = {
+      "CS": CS,
+      "dt": DT_MDL,
+      "long_enabled": long_enabled,
+      "long_override": long_override,
+      "nav_route_active": bool(nav_route_active and not nav_stale),
+      "nav_stale": nav_stale,
+      "lead": lead,
+      "cruise_standstill": cruise_standstill,
+    }
 
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
