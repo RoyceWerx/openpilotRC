@@ -63,6 +63,45 @@ def banner_lanes(banner) -> list[dict]:
   return lanes
 
 
+def intersection_lanes(step) -> list[dict]:
+  """Mapbox step.intersections[].lanes → navInstruction.lanes (fail-soft when absent).
+
+  Banner sub-lanes are preferred when present; many arterial turns only expose
+  lane guidance on the maneuver intersection (`valid` / `indications` /
+  `valid_indication`). Prefer the last intersection that carries lanes.
+  """
+  intersections = step.get('intersections') if isinstance(step, dict) else None
+  if not intersections:
+    return []
+  for inter in reversed(list(intersections)):
+    if not isinstance(inter, dict):
+      continue
+    raw = inter.get('lanes')
+    if not raw:
+      continue
+    lanes = []
+    for item in raw:
+      if not isinstance(item, dict):
+        continue
+      indications = item.get('indications') or []
+      directions = [lane_direction(str(d)) for d in indications]
+      # Mapbox: valid=True means this lane can be used for the upcoming maneuver
+      active = bool(item.get('valid', False)) or bool(item.get('active', False))
+      lane = {
+        'directions': directions,
+        'active': active,
+      }
+      valid_ind = item.get('valid_indication') or item.get('active_direction') or item.get('activeDirection')
+      if valid_ind:
+        lane['activeDirection'] = lane_direction(str(valid_ind))
+      elif active and len(directions) == 1:
+        lane['activeDirection'] = directions[0]
+      lanes.append(lane)
+    if lanes:
+      return lanes
+  return []
+
+
 def select_banner(banners, distance_to_maneuver):
   """The banner to show now: the last one still ahead of the ego, else the first."""
   if not banners:
@@ -70,10 +109,16 @@ def select_banner(banners, distance_to_maneuver):
   return next((b for b in reversed(banners) if distance_to_maneuver < b['distanceAlongGeometry']), banners[0])
 
 
-def set_banner(instruction, banners, distance_to_maneuver):
-  """Fill the banner fields from the banner to show now: the last one still ahead of the ego, else the first."""
+def set_banner(instruction, banners, distance_to_maneuver, step=None):
+  """Fill the banner fields from the banner to show now: the last one still ahead of the ego, else the first.
+
+  When the banner has no sub-lanes, fall back to Mapbox `step.intersections[].lanes`
+  so arterial multi-lane guidance can populate `navInstruction.lanes`.
+  """
   banner = select_banner(banners, distance_to_maneuver)
   if banner is None:
+    if step is not None:
+      instruction.lanes = intersection_lanes(step)
     return
   instruction.showFull = distance_to_maneuver < banner['distanceAlongGeometry']
   primary = banner['primary']
@@ -82,7 +127,25 @@ def set_banner(instruction, banners, distance_to_maneuver):
   instruction.maneuverModifier = primary.get('modifier') or ''
   if banner.get('secondary') is not None:
     instruction.maneuverSecondaryText = banner['secondary']['text']
-  instruction.lanes = banner_lanes(banner)
+  lanes = banner_lanes(banner)
+  if not lanes and step is not None:
+    lanes = intersection_lanes(step)
+  instruction.lanes = lanes
+
+
+def validate_via_waypoint(wp) -> tuple[float, float] | None:
+  """Classic NavDestinationWaypoints entry [[lon, lat], ...] → (lon, lat) if in range."""
+  try:
+    if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+      return None
+    lon, lat = float(wp[0]), float(wp[1])
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+      return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+      return None
+    return lon, lat
+  except (TypeError, ValueError):
+    return None
 
 
 def upcoming_maneuvers(route, step_idx, along_geometry, distance_to_maneuver):
@@ -214,6 +277,8 @@ class RouteEngine:
     destination = self.params.get("NavDestination")
     if destination is None:
       self.clear_route()
+      # Destination cleared → drop remaining vias (arrival / user clear)
+      self.params.remove("NavDestinationWaypoints")
       self.recompute_hold = 0
       self.polyline_recompute_hold = 0
       self.deviation_recompute_hold = 0
@@ -403,24 +468,18 @@ class RouteEngine:
 
       # Fail-safe: Mapbox Directions with optional opview via waypoints (Level 2 — never stall nav)
       # Classic openpilot schema: NavDestinationWaypoints = [[lon, lat], ...]
+      # Keep vias across off-route reroutes until arrival / destination clear / overwrite.
       coords = [self.last_position]
       via = self.params.get("NavDestinationWaypoints")
       if isinstance(via, list):
         for wp in via:
-          try:
-            if isinstance(wp, (list, tuple)) and len(wp) >= 2:
-              lon, lat = float(wp[0]), float(wp[1])
-              if math.isfinite(lon) and math.isfinite(lat):
-                coords.append((lon, lat))
-          except (TypeError, ValueError):
-            continue
+          parsed = validate_via_waypoint(wp)
+          if parsed is not None:
+            coords.append(parsed)
       coords.append(destination)
       r, _ = self._request_directions(coords, token, lang)
       if self._apply_route_response(r, ROUTE_SOURCE_FALLBACK, polyline_hash if constrained_coords else None,
                                     stop_index=stop_index):
-        # Drop vias after a successful route so a recompute doesn't re-include past stops
-        if len(coords) > 2:
-          self.params.remove("NavDestinationWaypoints")
         return
       self.clear_route()
 
@@ -445,7 +504,7 @@ class RouteEngine:
     # do NOT replay the previous turn's banner (that left stale maneuverType/modifier
     # all the way to the destination and made navGuided slow for a nonexistent turn).
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
-    set_banner(msg.navInstruction, step['bannerInstructions'], distance_to_maneuver_along_geometry)
+    set_banner(msg.navInstruction, step['bannerInstructions'], distance_to_maneuver_along_geometry, step=step)
 
     # Upcoming maneuvers (incl. current) for chained off-ramp → turn/roundabout
     msg.navInstruction.allManeuvers = upcoming_maneuvers(
@@ -471,6 +530,7 @@ class RouteEngine:
         # Clear route if driving away from destination
         if np.linalg.norm(local_meters(self.last_position, self.nav_destination)) > REROUTE_DISTANCE:
           self.params.remove("NavDestination")
+          self.params.remove("NavDestinationWaypoints")
           self.clear_route()
 
   def send_route(self):

@@ -77,10 +77,12 @@ def exit_lc_max_distance(v_ego: float, *, lane_guidance_ok: bool = False) -> flo
   return d_max
 
 
-def lane_guidance_supports(side: NavManeuverSide, lanes) -> bool:
+def lane_guidance_supports(side: NavManeuverSide, lanes, *, require_multi_lane: bool = False) -> bool:
   """True when navInstruction.lanes has an active lane whose activeDirection matches side.
 
   Fail-safe: missing / empty / malformed lanes → False (no early window bonus).
+  When require_multi_lane=True (arterial turn-pocket prep), also require len(lanes) >= 2
+  so a single-lane road never triggers multi-lane prep.
   """
   if side == NavManeuverSide.NONE or lanes is None:
     return False
@@ -90,6 +92,8 @@ def lane_guidance_supports(side: NavManeuverSide, lanes) -> bool:
   try:
     items = list(lanes)
   except TypeError:
+    return False
+  if require_multi_lane and len(items) < 2:
     return False
   for lane in items:
     try:

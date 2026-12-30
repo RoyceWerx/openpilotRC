@@ -22,7 +22,8 @@ from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation import rivian_route_match as rivian_rm
 from openpilot.selfdrive.navigation.navd import (
   POLYLINE_REROUTE_HOLD, REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine,
-  banner_lanes, lane_direction, set_banner, upcoming_maneuvers,
+  banner_lanes, intersection_lanes, lane_direction, set_banner, upcoming_maneuvers,
+  validate_via_waypoint,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
@@ -381,6 +382,39 @@ class TestRouteEngine(unittest.TestCase):
                      ['left', 'left', 'slightLeft', 'none', 'right', 'right', 'none'])
     self.assertEqual(banner_lanes({'primary': {}}), [])
 
+  def test_intersection_lanes_fallback(self):
+    """When banner has no sub-lanes, populate from Mapbox step.intersections[].lanes."""
+    step = {
+      'bannerInstructions': [
+        {'distanceAlongGeometry': 300, 'primary': {'text': 'Turn left', 'type': 'turn', 'modifier': 'left'}},
+      ],
+      'intersections': [
+        {'location': [0, 0]},  # no lanes
+        {'location': [0.001, 0], 'lanes': [
+          {'indications': ['left'], 'valid': True, 'valid_indication': 'left'},
+          {'indications': ['straight'], 'valid': False},
+          {'indications': ['straight', 'right'], 'valid': False},
+        ]},
+      ],
+    }
+    self.assertEqual(len(intersection_lanes(step)), 3)
+    instruction = messaging.new_message('navInstruction').navInstruction
+    set_banner(instruction, step['bannerInstructions'], 200, step=step)
+    lanes = [(lane.active, [str(d) for d in lane.directions], str(lane.activeDirection)) for lane in instruction.lanes]
+    self.assertEqual(lanes[0], (True, ['left'], 'left'))
+    self.assertEqual(lanes[1], (False, ['straight'], 'none'))
+    self.assertEqual(len(lanes), 3)
+    # Banner sub-lanes still win when present
+    sub = {'text': '', 'components': [
+      {'type': 'lane', 'text': '', 'active': True, 'directions': ['right'], 'active_direction': 'right'},
+      {'type': 'lane', 'text': '', 'active': False, 'directions': ['straight']},
+    ]}
+    banners = [{'distanceAlongGeometry': 300, 'primary': {'text': 'Turn right', 'type': 'turn', 'modifier': 'right'}, 'sub': sub}]
+    instruction = messaging.new_message('navInstruction').navInstruction
+    set_banner(instruction, banners, 200, step=step)
+    self.assertEqual(len(instruction.lanes), 2)
+    self.assertTrue(instruction.lanes[0].active)
+
   def test_route_sent_on_change_and_periodically(self):
     sent = lambda: sum(call.args[0] == 'navRoute' for call in self.pm.send.call_args_list)  # noqa: E731
     self.sm.frame = 1
@@ -568,7 +602,35 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
     self.assertGreaterEqual(url.count(";"), 3)
     self.assertIn("waypoints", get.call_args.kwargs["params"])
     self.assertEqual(engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
-    # Cleared after a successful route so past vias are not reused
+    # Persist vias across the first route / off-route reroute (cleared on arrival only)
+    self.assertEqual(self.values["NavDestinationWaypoints"], [[0.001, 0.001], [0.0015, 0.0]])
+
+  def test_via_waypoints_persist_across_reroute_and_validate_bounds(self):
+    self.assertEqual(validate_via_waypoint([ -96.8, 32.7 ]), (-96.8, 32.7))
+    self.assertIsNone(validate_via_waypoint([200.0, 32.7]))   # lon OOB
+    self.assertIsNone(validate_via_waypoint([-96.8, 99.0]))   # lat OOB
+    self.assertIsNone(validate_via_waypoint("nope"))
+
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    engine.last_position, engine.last_bearing = (0.0, 0.0), 90
+    # One valid via + one out-of-range via (dropped)
+    self.values["NavDestinationWaypoints"] = [[0.001, 0.001], [999.0, 0.0]]
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[0, 0], [0.001, 0.001], [0.002, 0]]}, "distance": 200, "duration": 20,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=response) as get:
+      engine.calculate_route((0.002, 0.0))
+    url = get.call_args.args[0]
+    # origin + 1 valid via + dest (invalid via skipped)
+    self.assertEqual(url.count(";"), 2)
+    # Params list unchanged (persistence); only validated copies go to Mapbox
+    self.assertEqual(self.values["NavDestinationWaypoints"], [[0.001, 0.001], [999.0, 0.0]])
+
+    # Destination clear removes vias
+    self.values.pop("NavDestination", None)
+    engine.nav_destination = (0.002, 0.0)
+    engine.recompute_route(gps_ok=True)
     self.assertNotIn("NavDestinationWaypoints", self.values)
 
   def test_missing_or_mismatched_handoff_uses_mapbox(self):

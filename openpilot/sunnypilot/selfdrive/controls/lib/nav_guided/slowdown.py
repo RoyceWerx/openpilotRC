@@ -455,8 +455,8 @@ class NavGuidedSlowdown:
     d_max_exit = EXIT_LC_MAX_M
     if maneuver.kind == NavManeuverKind.TURN:
       in_window = self._window_with_hysteresis(distance, TURN_DESIRE_MIN_M, TURN_DESIRE_MAX_M)
-      # Arterial turn-pocket prep: lanes must confirm the side (fail-safe when empty)
-      lane_ok = lane_guidance_supports(maneuver.side, lanes)
+      # Arterial turn-pocket prep: multi-lane (>=2) + matching side (fail-safe when empty)
+      lane_ok = lane_guidance_supports(maneuver.side, lanes, require_multi_lane=True)
     elif maneuver.kind == NavManeuverKind.ROUNDABOUT:
       in_window = self._window_with_hysteresis(distance, ROUNDABOUT_DESIRE_MIN_M, ROUNDABOUT_DESIRE_MAX_M)
     elif maneuver.kind == NavManeuverKind.EXIT:

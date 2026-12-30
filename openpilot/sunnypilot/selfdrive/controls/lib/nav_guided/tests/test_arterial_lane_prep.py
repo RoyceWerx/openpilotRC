@@ -40,7 +40,17 @@ def test_arterial_prep_requires_matching_lanes():
   ctrl.update(sm, True, False, 15.0, 0.0, 20.0, now=100.0)
   assert not ctrl.lane_prep_active
 
-  # Matching lanes at 300 m → prep
+  # Single-lane road (len==1) → never trigger multi-lane arterial prep
+  ctrl = NavGuidedSlowdown()
+  ctrl.enabled = True
+  ctrl.frame = 1
+  single = [{"directions": ["right"], "active": True, "activeDirection": "right"}]
+  sm = FakeSM(DummyNav("turn", "right", 300.0, lanes=single), recv_time=99.5,
+              car_state=DummyCarState(vEgo=15.0))
+  ctrl.update(sm, True, False, 15.0, 0.0, 20.0, now=100.0)
+  assert not ctrl.lane_prep_active
+
+  # Matching multi-lane (>=2) at 300 m → prep
   ctrl = NavGuidedSlowdown()
   ctrl.enabled = True
   ctrl.frame = 1
