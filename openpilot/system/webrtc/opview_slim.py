@@ -21,12 +21,19 @@ _GPS = {
 # a navRoute is thinned to at most this many points: ~23 kB, well under the data channel's 64 kB message limit
 NAV_ROUTE_MAX_POINTS = 1000
 
+# RiView multi-lane AR: cereal publishes radarTracks (Car.RadarData.points); liveTracksDEPRECATED is gone.
+# Wire JSON type for opview is still "liveTracks" (list of track dicts). Cap keeps messages tiny vs 64 kB.
+LIVE_TRACKS_MAX = 24
+# Active RadarPoint fields only (aRel / stationary / oncoming lived on LiveTracksDEPRECATED, not RadarPoint)
+_LIVE_TRACK = {"trackId": True, "dRel": True, "yRel": True, "vRel": True}
+
 # RiView Springbock / Chronos badge defaults when ModelManager names are absent
 JETLINK_BIG_MODEL_DEFAULT = "Springbock"
 JETLINK_FALLBACK_MODEL_DEFAULT = "Chronos"
 JETLINK_TRANSPORT_USB3 = "usb3"
 # Jetlink status is tiny; keep well under modelV2 rate so older tablets stay cool
 JETLINK_RATE_HZ = 2.0
+JETLINK_DETECTIONS_RATE_HZ = 5.0
 
 # a leaf is True (floats rounded to 3 places) or the number of places to keep, a struct (or a list of structs) is a dict
 # of its fields
@@ -108,6 +115,8 @@ OPVIEW_FIELDS: dict[str, dict] = {
     "lanes": {"directions": True, "active": True, "activeDirection": True},
     "allManeuvers": {"distance": True, "type": True, "modifier": True},
   },
+  # list-of-track schema for RiView AR; cereal source is radarTracks.points (see slim_live_tracks)
+  "liveTracks": _LIVE_TRACK,
 }
 
 # messages per second. modelV2 drives the redraw and is sent whole-rate, anything unlisted gets 20 Hz
@@ -120,6 +129,9 @@ OPVIEW_RATES_HZ: dict[str, float] = {
   "carControlSP": 10., "vehicleParameters": 10., "gpsLocationExternal": 5., "gpsLocation": 5., "navInstruction": 2.,
   "navRoute": 5.,  # navd sends it when it changes and every 10 s, all of them go through
   "jetlink": JETLINK_RATE_HZ,  # synthetic Springbock / Chronos health for RiView
+  "jetlinkDetections": JETLINK_DETECTIONS_RATE_HZ,  # optional Jetlink UDP sidecar detections for RiView AR
+  "liveTracks": 10.0,  # RiView wire name; cereal service is radarTracks
+  "radarTracks": 10.0,  # same rate when subscribed under the cereal name
 }
 
 
@@ -172,6 +184,71 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
   except (TypeError, ValueError):
     return default
   return v if math.isfinite(v) else default
+
+
+def _live_tracks_source(msg: Any) -> Any:
+  """Normalize radarTracks / liveTracks inputs to an iterable of track-like objects."""
+  if msg is None:
+    return ()
+  if isinstance(msg, dict):
+    points = msg.get("points", msg.get("liveTracks", ()))
+    return points if points is not None else ()
+  # Car.RadarData (cereal radarTracks)
+  points = getattr(msg, "points", None)
+  if points is not None and not isinstance(msg, (list, tuple, capnp._DynamicListReader)):
+    return points
+  if isinstance(msg, (list, tuple, capnp._DynamicListReader)):
+    return msg
+  return ()
+
+
+def _slim_one_live_track(pt: Any) -> dict[str, Any] | None:
+  """One RadarPoint / mock → JSON-ready track; skip unusable entries."""
+  try:
+    if isinstance(pt, dict):
+      track_id = pt.get("trackId", 0)
+      d_rel = pt.get("dRel", 0.0)
+      y_rel = pt.get("yRel", 0.0)
+      v_rel = pt.get("vRel", 0.0)
+    else:
+      track_id = getattr(pt, "trackId", 0)
+      d_rel = getattr(pt, "dRel", 0.0)
+      y_rel = getattr(pt, "yRel", 0.0)
+      v_rel = getattr(pt, "vRel", 0.0)
+  except Exception:
+    return None
+  try:
+    tid = int(track_id)
+  except (TypeError, ValueError):
+    tid = 0
+  return {
+    "trackId": tid,
+    "dRel": round(_safe_float(d_rel), 3),
+    "yRel": round(_safe_float(y_rel), 3),
+    "vRel": round(_safe_float(v_rel), 3),
+  }
+
+
+def slim_live_tracks(msg: Any) -> list[dict[str, Any]]:
+  """Slim cereal radarTracks (or a bare track list) to at most LIVE_TRACKS_MAX closest tracks.
+
+  Sorted by abs(dRel) ascending so near-field vehicles win when capping. Empty / malformed → [].
+  Non-finite floats become 0.0. Accepts capnp readers, plain lists, and dict mocks.
+  """
+  tracks: list[dict[str, Any]] = []
+  try:
+    source = _live_tracks_source(msg)
+  except Exception:
+    return []
+  try:
+    for pt in source:
+      track = _slim_one_live_track(pt)
+      if track is not None:
+        tracks.append(track)
+  except TypeError:
+    return []
+  tracks.sort(key=lambda t: abs(t["dRel"]))
+  return tracks[:LIVE_TRACKS_MAX]
 
 
 def _bundle_display_name(bundle: Any) -> str | None:
@@ -247,5 +324,10 @@ def slim(service: str, msg: Any) -> Any:
   if service == "jetlink":
     # Synthetic message already a plain dict from jetlink_telemetry()
     return msg if isinstance(msg, dict) else jetlink_telemetry(msg)
+  if service in ("liveTracks", "radarTracks"):
+    return slim_live_tracks(msg)
+  if service == "jetlinkDetections":
+    # Synthetic UDP sidecar payload already a plain dict
+    return msg if isinstance(msg, dict) else {}
   spec = OPVIEW_FIELDS.get(service)
   return _plain(msg) if spec is None else pick(msg, spec)
