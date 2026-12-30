@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import os
 import time
 
@@ -400,10 +401,26 @@ class RouteEngine:
             except requests.exceptions.RequestException:
               cloudlog.exception("navd.rivian_constrained_retry_failed")
 
-      # Fail-safe: standard point-to-point Mapbox Directions (Level 2 — never stall nav)
-      r, _ = self._request_directions([self.last_position, destination], token, lang)
+      # Fail-safe: Mapbox Directions with optional opview via waypoints (Level 2 — never stall nav)
+      # Classic openpilot schema: NavDestinationWaypoints = [[lon, lat], ...]
+      coords = [self.last_position]
+      via = self.params.get("NavDestinationWaypoints")
+      if isinstance(via, list):
+        for wp in via:
+          try:
+            if isinstance(wp, (list, tuple)) and len(wp) >= 2:
+              lon, lat = float(wp[0]), float(wp[1])
+              if math.isfinite(lon) and math.isfinite(lat):
+                coords.append((lon, lat))
+          except (TypeError, ValueError):
+            continue
+      coords.append(destination)
+      r, _ = self._request_directions(coords, token, lang)
       if self._apply_route_response(r, ROUTE_SOURCE_FALLBACK, polyline_hash if constrained_coords else None,
                                     stop_index=stop_index):
+        # Drop vias after a successful route so a recompute doesn't re-include past stops
+        if len(coords) > 2:
+          self.params.remove("NavDestinationWaypoints")
         return
       self.clear_route()
 

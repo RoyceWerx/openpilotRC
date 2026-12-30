@@ -606,6 +606,7 @@ class DestinationWriter:
       self._clear_handoff()
       if self.written is not None and self.params.get("NavDestination") == self.written:
         self.params.remove("NavDestination")
+        self.params.remove("NavDestinationWaypoints")
         self.written = None
         return "cleared the destination (Rivian trip ended)"
       self.written = None
@@ -618,6 +619,8 @@ class DestinationWriter:
     # navd immediately recalculates the next leg (no stale maneuvers held).
     dest = {"latitude": target.latitude, "longitude": target.longitude}
     self.params.put("NavDestination", dest, block=True)
+    # Rivian Google Maps polyline supersedes any opview Mapbox via waypoints
+    self.params.remove("NavDestinationWaypoints")
     self.key, self.written = target.key, dest
     poly_note = self._sync_handoff(target, polyline, force=True)
     msg = f"set the destination to {target.describe()}"

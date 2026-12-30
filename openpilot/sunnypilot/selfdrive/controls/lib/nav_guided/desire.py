@@ -60,6 +60,11 @@ EXIT_LC_TIME_S = 14.0          # seconds of lookahead at cruise
 EXIT_LC_MAX_CEILING_M = 550.0  # hard cap (Mapbox / vision horizon)
 EXIT_LC_LANE_BONUS_M = 80.0    # extra when banner lane guidance confirms the side
 
+# Multi-lane arterial intersection turn-pocket prep (HUD lanePrepActive only).
+# Fail-safe: requires navInstruction.lanes matching the turn side; empty → no prep.
+ARTERIAL_LANE_PREP_MIN_M = 250.0
+ARTERIAL_LANE_PREP_MAX_M = 400.0
+
 NAV_STALE_S = 3.0
 
 

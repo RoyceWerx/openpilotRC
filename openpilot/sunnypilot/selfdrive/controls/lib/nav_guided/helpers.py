@@ -293,7 +293,8 @@ BLOCK_REASON_VALUES = frozenset({
 })
 
 
-def nav_guided_block_cue(block_reason: str | None, *, lane_prep_active: bool = False) -> str:
+def nav_guided_block_cue(block_reason: str | None, *, lane_prep_active: bool = False,
+                         maneuver_kind: int = 0) -> str:
   """Concise Level-2 HUD cue when holding for BSM / prep / override."""
   reason = (block_reason or BLOCK_REASON_NONE).strip().lower()
   if reason == BLOCK_REASON_BLINDSPOT:
@@ -307,6 +308,9 @@ def nav_guided_block_cue(block_reason: str | None, *, lane_prep_active: bool = F
   if reason == BLOCK_REASON_STALE_NAV:
     return "Waiting: nav"
   if lane_prep_active:
+    # Arterial intersection turn pocket vs highway exit / ramp
+    if maneuver_kind == int(NavManeuverKind.TURN):
+      return "Prep turn lane"
     return "Prep exit lane"
   return ""
 

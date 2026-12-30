@@ -85,7 +85,9 @@ OPVIEW_FIELDS: dict[str, dict] = {
       "preActionS": True, "turnAngleDeg": True, "maneuverKind": True, "geometryValid": True,
       "routeSource": True,  # rivian_google_maps | mapbox_fallback
       "blockReason": True,  # none|blindspot|road_edge|speed_high|driver_override|stale_nav
-      "lanePrepActive": True,  # highway-exit / multi-lane prep window
+      "lanePrepActive": True,  # highway-exit / multi-lane / arterial turn-pocket prep window
+      "launchArmed": True,  # standstill in Drive + active route, waiting for go-ahead
+      "launchActive": True,  # capped creep ramp after stalk Resume / brief gas tap
     },
     "longitudinalPlanSource": True,
   },

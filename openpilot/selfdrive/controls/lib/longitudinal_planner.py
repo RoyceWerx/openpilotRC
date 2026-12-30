@@ -134,7 +134,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    raw_should_stop = any(should_stop for _, _, should_stop in candidates)
+    # Level-2 armed launch: hold stop until stalk/gas go-ahead; then capped creep
+    output_a_target, raw_should_stop = self.apply_armed_launch(output_a_target, raw_should_stop)
+    self.output_should_stop = raw_should_stop
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     # SCC-Vision → cruise/MPC handoff: upward-only aTarget exit slew (never delays braking)
     long_override = bool(sm['carControl'].cruiseControl.override)

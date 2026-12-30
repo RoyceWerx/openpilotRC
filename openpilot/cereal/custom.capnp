@@ -231,6 +231,9 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     # Append-only for wire compatibility (RiView / older APKs ignore unknown keys)
     blockReason @14 :Text;      # none|blindspot|road_edge|speed_high|driver_override|stale_nav
     lanePrepActive @15 :Bool;   # inside speed-scaled highway-exit / multi-lane prep window
+    # Append-only: armed standstill launch (Drive + 0 mph + active route, waiting for go-ahead)
+    launchArmed @16 :Bool;      # holding at standstill; waiting for stalk Resume / brief gas tap
+    launchActive @17 :Bool;     # creep ramp in progress after explicit driver go-ahead
   }
 
   struct DynamicExperimentalControlDEPRECATED {

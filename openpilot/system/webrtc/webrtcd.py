@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from typing import Any
 
-from openpilot.system.webrtc.opview_nav import set_nav_destination
+from openpilot.system.webrtc.opview_nav import set_nav_destination, set_nav_destination_message
 from openpilot.system.webrtc.opview_web import local_ip
 from openpilot.system.webrtc.viewer import ViewerHeartbeat
 from openpilot.system.webrtc.device.bitrate import LivestreamBitrateController
@@ -174,6 +174,12 @@ class StreamSession:
             if self.opview:
               error = set_nav_destination(self.params, payload.get("data"))
               reply = json.dumps({"type": "navDestinationResult", "data": {"ok": error is None, "error": error}})
+              self.stream.get_messaging_channel().send(reply)
+          case "setNavDestination":
+            # RiViewRC Google Maps intake: lat/lon/name/address?/waypoints? → Params for navd
+            if self.opview:
+              error = set_nav_destination_message(self.params, payload)
+              reply = json.dumps({"type": "setNavDestinationResult", "data": {"ok": error is None, "error": error}})
               self.stream.get_messaging_channel().send(reply)
           case "enableTimingSei":
             for track in self.video_tracks:

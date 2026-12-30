@@ -551,6 +551,26 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
     self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
     self.assertIsNotNone(self.engine.route)
 
+  def test_opview_via_waypoints_included_without_rivian_handoff(self):
+    """NavDestinationWaypoints [[lon, lat], ...] become Mapbox vias when no Rivian polyline."""
+    engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
+    engine.last_position, engine.last_bearing = (0.0, 0.0), 90
+    self.values["NavDestinationWaypoints"] = [[0.001, 0.001], [0.0015, 0.0]]
+    response = mapbox_response([
+      {"geometry": {"coordinates": [[0, 0], [0.001, 0.001], [0.002, 0]]}, "distance": 200, "duration": 20,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=response) as get:
+      engine.calculate_route((0.002, 0.0))
+    self.assertEqual(get.call_count, 1)
+    # origin + 2 vias + destination → silent waypoints param 0;last
+    url = get.call_args.args[0]
+    self.assertGreaterEqual(url.count(";"), 3)
+    self.assertIn("waypoints", get.call_args.kwargs["params"])
+    self.assertEqual(engine.route_source, rivian_rm.ROUTE_SOURCE_FALLBACK)
+    # Cleared after a successful route so past vias are not reused
+    self.assertNotIn("NavDestinationWaypoints", self.values)
+
   def test_missing_or_mismatched_handoff_uses_mapbox(self):
     engine = route_engine(self.sm, self.pm, self.values, rivian_route_file=str(Path(self.directory.name) / "missing.json"))
     engine.last_position, engine.last_bearing = (0, 0), 90
