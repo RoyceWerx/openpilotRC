@@ -1,11 +1,11 @@
 import asyncio
 import json
 import logging
+import os
+import time
 from typing import Any
 
 import capnp
-import os
-import time
 
 from opendbc.car.structs import car
 from openpilot.cereal import messaging
@@ -13,6 +13,15 @@ from openpilot.common.params import Params
 from openpilot import jetlink_adapter
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCentering, get_lane_centering
 from openpilot.system.webrtc import opview_slim
+from openpilot.system.webrtc.device.jetlink_detections import (
+  JETLINK_DETECTIONS_HOST,
+  JETLINK_DETECTIONS_MAX_BYTES,
+  JETLINK_DETECTIONS_OBJS_MAX,
+  JETLINK_DETECTIONS_PORT,
+  JETLINK_DETECTIONS_STALE_S,
+  JetlinkDetectionsReceiver,
+  normalize_jetlink_detections,
+)
 from openpilot.system.webrtc.opview_nav import nav_destination
 from openpilot.selfdrive.navigation.rivian_route_match import NAV_ROUTE_FILE, read_nav_route_handoff
 from openpilot.selfdrive.navigation.rivian_vehicle import LIVE_FILE, read_live
@@ -24,6 +33,25 @@ POWER_SPLIT_ADDR = 0x1E0
 POWER_SPLIT_ZERO = 30150
 POWER_SPLIT_GAP_S = 0.1
 
+# cereal publishes radarTracks; RiView's opview data channel expects the liveTracks wire name
+_LIVE_TRACKS_CEREAL = "radarTracks"
+_LIVE_TRACKS_WIRE = "liveTracks"
+
+# Re-export detections helpers for callers / tests that import from messaging
+__all__ = [
+  "CerealIncomingMessageProxy",
+  "CerealOutgoingMessageProxy",
+  "DynamicPubMaster",
+  "JETLINK_DETECTIONS_HOST",
+  "JETLINK_DETECTIONS_MAX_BYTES",
+  "JETLINK_DETECTIONS_OBJS_MAX",
+  "JETLINK_DETECTIONS_PORT",
+  "JETLINK_DETECTIONS_STALE_S",
+  "JetlinkDetectionsReceiver",
+  "normalize_jetlink_detections",
+  "power_split",
+]
+
 
 def power_split(can_msgs: Any) -> dict[str, int] | None:
   """{front, rear} relative to zero torque from a can message's frames, or None when 0x1E0 isn't in them"""
@@ -34,18 +62,34 @@ def power_split(can_msgs: Any) -> dict[str, int] | None:
   return None
 
 
+def _opview_outgoing_services(services: list[str]) -> list[str]:
+  """Map RiView's liveTracks request onto cereal's radarTracks subscription."""
+  out: list[str] = []
+  seen: set[str] = set()
+  for name in services:
+    mapped = _LIVE_TRACKS_CEREAL if name == _LIVE_TRACKS_WIRE else name
+    if mapped not in seen:
+      out.append(mapped)
+      seen.add(mapped)
+  return out
+
+
 class CerealOutgoingMessageProxy:
-  def __init__(self, services: list[str], enabled: bool = True, raw: bool = False, opview: bool = False):
+  def __init__(self, services: list[str], enabled: bool = True, raw: bool = False, opview: bool = False,
+               jetlink_detections: JetlinkDetectionsReceiver | None = None,
+               jetlink_detections_host: str = JETLINK_DETECTIONS_HOST,
+               jetlink_detections_port: int = JETLINK_DETECTIONS_PORT):
     self.logger = logging.getLogger("webrtcd")
-    self.services = list(services)
     self.raw = raw
+    self.opview = opview  # slim each service (opview_slim.py) and also send the settings the app can't see
+    # opview: accept liveTracks from the app, subscribe to cereal radarTracks
+    self.services = _opview_outgoing_services(list(services)) if opview else list(services)
     if raw:
       self.socks = [messaging.sub_sock(s) for s in self.services]
     else:
       self.sm = messaging.SubMaster(self.services)
     self.channels = []
     self._enabled = enabled
-    self.opview = opview  # slim each service (opview_slim.py) and also send the settings the app can't see
     self.params = Params()
     self._last_sent: dict[str, float] = {}
     self._car: dict[str, Any] | None = None
@@ -54,6 +98,12 @@ class CerealOutgoingMessageProxy:
     # Jetlink / Springbock badge: cache ModelManager names (params JSON), refresh slowly
     self._jetlink_names: tuple[str | None, str | None] = (None, None)
     self._jetlink_names_at: float = 0.0
+    # Optional Jetlink detections UDP relay (opview only; silent when unbound / stale)
+    self._jetlink_detections: JetlinkDetectionsReceiver | None = None
+    if opview:
+      self._jetlink_detections = jetlink_detections if jetlink_detections is not None else JetlinkDetectionsReceiver.shared(
+        host=jetlink_detections_host, port=jetlink_detections_port,
+      )
 
   def add_channel(self, channel):
     self.channels.append(channel)
@@ -115,14 +165,16 @@ class CerealOutgoingMessageProxy:
     for service, updated in self.sm.updated.items():
       if not updated:
         continue
+      wire_type = _LIVE_TRACKS_WIRE if (self.opview and service == _LIVE_TRACKS_CEREAL) else service
       if self.opview:
-        if now - self._last_sent.get(service, 0.) < opview_slim.min_gap_s(service):
+        rate_key = _LIVE_TRACKS_WIRE if service == _LIVE_TRACKS_CEREAL else service
+        if now - self._last_sent.get(rate_key, 0.) < opview_slim.min_gap_s(rate_key):
           continue
-        self._last_sent[service] = now
-        msg_dict = opview_slim.slim(service, self.sm[service])
+        self._last_sent[rate_key] = now
+        msg_dict = opview_slim.slim(wire_type, self.sm[service])
       else:
         msg_dict = self.to_json(self.sm[service])
-      self._send(service, msg_dict, self.sm.logMonoTime[service], self.sm.valid[service])
+      self._send(wire_type, msg_dict, self.sm.logMonoTime[service], self.sm.valid[service])
 
     if self.opview and now - self._last_sent.get("opviewParams", 0.) >= 1.:
       self._last_sent["opviewParams"] = now
@@ -131,6 +183,7 @@ class CerealOutgoingMessageProxy:
 
     if self.opview:
       self._maybe_send_jetlink(now)
+      self._maybe_send_jetlink_detections(now)
 
     if self._can is not None and (self._car or {}).get("CarBrand") == "rivian" and \
        now - self._last_sent.get("powerSplit", 0.) >= POWER_SPLIT_GAP_S:
@@ -201,6 +254,19 @@ class CerealOutgoingMessageProxy:
     )
     self._last_sent["jetlink"] = now
     self._send("jetlink", data, mono)
+
+  def _maybe_send_jetlink_detections(self, now: float) -> None:
+    """Forward a fresh Jetlink detections UDP packet on the opview channel (≤ 5 Hz). Silent when absent/stale."""
+    recv = self._jetlink_detections
+    if recv is None:
+      return
+    if now - self._last_sent.get("jetlinkDetections", 0.) < opview_slim.min_gap_s("jetlinkDetections"):
+      return
+    data = recv.poll()
+    if data is None:
+      return
+    self._last_sent["jetlinkDetections"] = now
+    self._send("jetlinkDetections", data, time.monotonic_ns())
 
   async def run(self):
     while True:

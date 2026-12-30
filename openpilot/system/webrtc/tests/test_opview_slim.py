@@ -14,6 +14,12 @@ def test_every_listed_field_exists():
   # a typo or a schema change must fail here, not leave the app without a readout
   for service in opview_slim.OPVIEW_FIELDS:
     ev = log.Event.new_message()
+    if service == "liveTracks":
+      # cereal renamed liveTracks → radarTracks (Car.RadarData.points); slim still under liveTracks
+      rt = ev.init("radarTracks")
+      rt.init("points", 1)
+      json.dumps(opview_slim.slim("liveTracks", getattr(ev.as_reader(), "radarTracks")))
+      continue
     ev.init(service, 1) if service == "onroadEvents" else ev.init(service)
     json.dumps(opview_slim.slim(service, getattr(ev.as_reader(), service)))
 
@@ -188,3 +194,73 @@ def test_jetlink_slim_service_passthrough():
   data = opview_slim.jetlink_telemetry(None)
   assert opview_slim.slim("jetlink", data) == data
   assert opview_slim.min_gap_s("jetlink") > 0.
+
+
+def _radar_tracks(points):
+  """Build a cereal radarTracks reader from [(trackId, dRel, yRel, vRel), ...]."""
+  def build(rt):
+    pts = rt.init("points", len(points))
+    for i, (tid, d, y, v) in enumerate(points):
+      pts[i].trackId = tid
+      pts[i].dRel = d
+      pts[i].yRel = y
+      pts[i].vRel = v
+  return _reader("radarTracks", build)
+
+
+def test_live_tracks_rate_and_fields():
+  assert opview_slim.OPVIEW_RATES_HZ["liveTracks"] == 10.0
+  assert opview_slim.OPVIEW_RATES_HZ["radarTracks"] == 10.0
+  assert opview_slim.OPVIEW_RATES_HZ["jetlinkDetections"] == 5.0
+  assert set(opview_slim.OPVIEW_FIELDS["liveTracks"]) == {"trackId", "dRel", "yRel", "vRel"}
+  assert opview_slim.LIVE_TRACKS_MAX == 24
+  assert 0. < opview_slim.min_gap_s("liveTracks") <= 0.9 / 10.
+
+
+def test_live_tracks_slim_from_radar_tracks_rounds_and_fields():
+  out = opview_slim.slim("liveTracks", _radar_tracks([
+    (7, 12.34567, -0.51234, -2.1004),
+  ]))
+  assert out == [{"trackId": 7, "dRel": 12.346, "yRel": -0.512, "vRel": -2.1}]
+  # cereal name aliases to the same slim path
+  assert opview_slim.slim("radarTracks", _radar_tracks([(1, 5.0, 0.0, 0.0)])) == [
+    {"trackId": 1, "dRel": 5.0, "yRel": 0.0, "vRel": 0.0},
+  ]
+  json.dumps(out)
+
+
+def test_live_tracks_empty_and_mocks():
+  assert opview_slim.slim("liveTracks", _radar_tracks([])) == []
+  assert opview_slim.slim("liveTracks", None) == []
+  assert opview_slim.slim("liveTracks", {"points": []}) == []
+  assert opview_slim.slim("liveTracks", []) == []
+  # plain Python list / dict mocks (no capnp)
+  mocks = [
+    {"trackId": 2, "dRel": 8.9999, "yRel": 1.1111, "vRel": float("nan")},
+    {"trackId": 3, "dRel": float("inf"), "yRel": -0.5, "vRel": 1.0},
+  ]
+  out = opview_slim.slim("liveTracks", mocks)
+  assert out[0]["trackId"] == 3 and out[0]["dRel"] == 0.0  # non-finite → 0, sorted by abs(dRel)
+  assert out[1]["vRel"] == 0.0 and out[1]["dRel"] == 9.0
+
+
+def test_live_tracks_caps_to_closest_by_abs_drel():
+  n = opview_slim.LIVE_TRACKS_MAX + 10
+  pts = [(i, float(100 - i), 0.1 * i, -0.5) for i in range(n)]  # larger i → smaller dRel
+  out = opview_slim.slim("liveTracks", _radar_tracks(pts))
+  assert len(out) == opview_slim.LIVE_TRACKS_MAX
+  # closest first by abs(dRel)
+  assert [t["dRel"] for t in out] == sorted(t["dRel"] for t in out)
+  kept_ids = {t["trackId"] for t in out}
+  # the LIVE_TRACKS_MAX closest (largest trackIds here) survive; farthest are dropped
+  assert kept_ids == set(range(n - opview_slim.LIVE_TRACKS_MAX, n))
+  assert out[0]["trackId"] == n - 1  # smallest dRel
+  assert len(json.dumps(out)) < 8_000
+
+
+def test_live_tracks_capnp_list_reader_points():
+  # Direct DynamicListReader of points (via radarTracks.points)
+  msg = _radar_tracks([(9, 3.3333, -1.25, 0.001)])
+  out = opview_slim.slim_live_tracks(msg.points)
+  assert out == [{"trackId": 9, "dRel": 3.333, "yRel": -1.25, "vRel": 0.001}]
+  assert isinstance(msg.points, __import__("capnp")._DynamicListReader)
