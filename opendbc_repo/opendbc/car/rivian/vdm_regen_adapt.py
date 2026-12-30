@@ -25,7 +25,8 @@ import math
 # carcontroller / controlsd rate
 DT_DEFAULT = 0.01
 
-# Slow residual EMA (seconds)
+# Slow residual EMA (seconds) — 20–30 s band; 20 s keeps adapt responsive
+# without chasing grade/wind noise once the residual deadband is applied.
 TAU_EMA = 20.0
 
 # Adaptive delta hard bounds around PR #16 nominal table (m/s²)
@@ -34,6 +35,10 @@ DELTA_MAX = 0.12
 
 # Rate limit on adaptive delta (m/s³) — ~1 full-scale travel per ~2.4 s
 DELTA_RATE_LIMIT = 0.05
+
+# Soft residual deadband before EMA (m/s²). Minor road-grade / wind noise
+# inside ±0.08 never integrates toward the ±0.12 clamp during nominal driving.
+RESIDUAL_DEADBAND = 0.08
 
 # Clean mild-regen update gates
 V_EGO_MIN = 3.0          # m/s
@@ -58,6 +63,15 @@ def _clamp(x: float, lo: float, hi: float) -> float:
 def _smoothstep(x: float) -> float:
   x = _clamp(x, 0.0, 1.0)
   return x * x * (3.0 - 2.0 * x)
+
+
+def residual_deadband(residual: float, deadband: float = RESIDUAL_DEADBAND) -> float:
+  """Soft-knee deadband on aEgo−cmd before EMA (0 inside ±deadband, excess outside)."""
+  if residual > deadband:
+    return residual - deadband
+  if residual < -deadband:
+    return residual + deadband
+  return 0.0
 
 
 def hard_brake_adapt_scale(cmd_accel: float) -> float:
@@ -199,7 +213,9 @@ class VdmRegenAdapt:
     if ok:
       # Expected plant response ≈ cmd once PR #16 nominal FF closes the bias.
       # Remaining residual captures high-SOC / cold-pack / unmodelled regen taper.
-      residual = a_ego - cmd_accel
+      # Sign: residual = aEgo − cmd. Weak regen (aEgo less negative than cmd) →
+      # residual > 0 → adaptive_delta < 0 (add decel). Strong regen → opposite.
+      residual = residual_deadband(a_ego - cmd_accel)
       alpha = self._alpha()
       self.residual_ema += alpha * (residual - self.residual_ema)
 

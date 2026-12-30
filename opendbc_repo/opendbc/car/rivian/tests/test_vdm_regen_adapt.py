@@ -12,11 +12,13 @@ from opendbc.car.rivian.vdm_regen_adapt import (
   DELTA_MIN,
   DELTA_RATE_LIMIT,
   DT_DEFAULT,
+  RESIDUAL_DEADBAND,
   TAPER_SCALE,
   TAU_EMA,
   V_EGO_MIN,
   VdmRegenAdapt,
   hard_brake_adapt_scale,
+  residual_deadband,
 )
 
 
@@ -55,6 +57,65 @@ class TestHardBrakeScale(unittest.TestCase):
     assert 0.0 < s_lo < s_mid < s_hi < 1.0
 
 
+class TestResidualDeadband(unittest.TestCase):
+  def test_soft_deadband_helper(self):
+    assert residual_deadband(0.0) == 0.0
+    assert residual_deadband(RESIDUAL_DEADBAND) == 0.0
+    assert residual_deadband(-RESIDUAL_DEADBAND) == 0.0
+    assert residual_deadband(0.05) == 0.0
+    assert abs(residual_deadband(0.10) - 0.02) < 1e-12
+    assert abs(residual_deadband(-0.12) - (-0.04)) < 1e-12
+
+  def test_noise_inside_deadband_never_drifts_to_clamp(self):
+    """Road-grade/wind noise ±0.05 must not walk adaptive_delta to ±0.12."""
+    a = VdmRegenAdapt(dt=DT_DEFAULT)
+    cmd = -0.6
+    for i in range(int(TAU_EMA / DT_DEFAULT) * 10):
+      noise = 0.05 if (i % 2 == 0) else -0.05
+      delta, _ = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=cmd + noise))
+      assert abs(delta) < 0.02, f"noise drifted delta={delta} at frame {i}"
+      assert abs(a.residual_ema) < 1e-6
+    assert abs(delta) < 1e-4
+
+
+class TestSignConvention(unittest.TestCase):
+  def test_weaker_decel_adaptive_delta_negative(self):
+    """High SOC / cold pack: cmd=-0.8, aEgo=-0.5 → residual=+0.3 → adaptive_delta < 0."""
+    a = VdmRegenAdapt(dt=DT_DEFAULT)
+    cmd = -0.8
+    a_ego = -0.5
+    assert abs((a_ego - cmd) - 0.3) < 1e-12  # weaker deceleration than commanded
+    for _ in range(int(TAU_EMA / DT_DEFAULT) * 3):
+      delta, ratio = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=a_ego))
+    assert delta < 0.0, f"weak regen must shift adaptive_delta negative, got {delta}"
+    assert delta >= DELTA_MIN - 1e-9
+    assert ratio > 0.0
+    # Adding negative delta restores more regen around PR #16 table
+    nominal = cmd + rivian_vdm_feedforward_offset(cmd)
+    assert (nominal + delta) < nominal
+
+  def test_stronger_decel_adaptive_delta_positive(self):
+    """Over-strong regen: aEgo more negative than cmd → adaptive_delta > 0."""
+    a = VdmRegenAdapt(dt=DT_DEFAULT)
+    cmd = -0.5
+    a_ego = -0.85  # residual = -0.35 after deadband → -0.27
+    assert (a_ego - cmd) < -RESIDUAL_DEADBAND
+    for _ in range(int(TAU_EMA / DT_DEFAULT) * 3):
+      delta, ratio = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=a_ego))
+    assert delta > 0.0, f"strong regen must shift adaptive_delta positive, got {delta}"
+    assert delta <= DELTA_MAX + 1e-9
+    assert ratio == 0.0
+
+  def test_hard_brake_stays_exactly_zero_after_adapt(self):
+    a = VdmRegenAdapt(dt=DT_DEFAULT)
+    for _ in range(int(TAU_EMA / DT_DEFAULT) * 3):
+      a.update(**_mild_kwargs(cmd_accel=-0.8, a_ego=-0.5))
+    assert a._delta_state < 0.0
+    for cmd in (-2.0, -2.5, -3.5):
+      delta, _ = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=cmd, v_ego=20.0))
+      assert delta == 0.0000
+
+
 class TestVdmRegenAdaptNominal(unittest.TestCase):
   def test_zero_residual_stays_near_zero(self):
     a = VdmRegenAdapt(dt=DT_DEFAULT)
@@ -67,7 +128,7 @@ class TestVdmRegenAdaptNominal(unittest.TestCase):
     """High-SOC / cold-pack style: aEgo less negative than cmd → weak regen → negative delta."""
     a = VdmRegenAdapt(dt=DT_DEFAULT)
     cmd = -0.7
-    # Plant delivers only -0.4 (weak regen / tapered)
+    # Plant delivers only -0.4 (weak regen / tapered); residual +0.3 > deadband
     for _ in range(int(TAU_EMA / DT_DEFAULT) * 3):
       delta, ratio = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=-0.4))
     assert delta < 0.0, f"expected negative adaptive for weak regen, got {delta}"
@@ -83,7 +144,7 @@ class TestVdmRegenAdaptNominal(unittest.TestCase):
     a = VdmRegenAdapt(dt=DT_DEFAULT)
     cmd = -0.5
     for _ in range(int(TAU_EMA / DT_DEFAULT) * 3):
-      delta, ratio = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=-0.75))
+      delta, ratio = a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=-0.85))
     assert delta > 0.0
     assert delta <= DELTA_MAX + 1e-9
     assert ratio == 0.0  # residual negative → taper ratio 0
@@ -288,16 +349,18 @@ class TestComposeWithPr16(unittest.TestCase):
 
 class TestEmaTimeConstant(unittest.TestCase):
   def test_tau_approximately_20s(self):
-    """After ~τ of constant residual, EMA should be ~63% of step."""
+    """After ~τ of constant residual, EMA should be ~63% of deadbanded step."""
     a = VdmRegenAdapt(dt=DT_DEFAULT, tau=TAU_EMA)
-    residual = 0.10
+    residual = 0.20  # raw; deadbanded input = 0.20 - 0.08 = 0.12
+    deadbanded = residual_deadband(residual)
+    assert abs(deadbanded - 0.12) < 1e-12
     cmd = -0.5
     a_ego = cmd + residual
     n = int(TAU_EMA / DT_DEFAULT)
     for _ in range(n):
       a.update(**_mild_kwargs(cmd_accel=cmd, a_ego=a_ego))
-    # 1 - e^-1 ≈ 0.632
-    assert abs(a.residual_ema / residual - (1.0 - math.exp(-1.0))) < 0.02
+    # 1 - e^-1 ≈ 0.632 of the deadbanded residual
+    assert abs(a.residual_ema / deadbanded - (1.0 - math.exp(-1.0))) < 0.02
 
 
 if __name__ == "__main__":

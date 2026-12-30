@@ -8,7 +8,9 @@ from opendbc.car.rivian.rivian_lat_lead import (
   DT_DEFAULT,
   LEAD_ANGLE_MAX_DEG,
   LEAD_GAIN_S,
+  LEAD_SLEW_RATE_DPS,
   RATE_DEADBAND_DPS,
+  RATE_FILTER_TAU,
   RivianLatLead,
   V_LEAD_OFF_HI,
   V_LEAD_OFF_LO,
@@ -16,6 +18,21 @@ from opendbc.car.rivian.rivian_lat_lead import (
   speed_lead_scale,
 )
 from opendbc.car.rivian.values import CarControllerParams
+
+
+def _count_sign_reversals(series: list[float], eps: float = 1e-9) -> int:
+  """Count times consecutive first-differences change sign (ignore near-zero)."""
+  diffs = [series[i + 1] - series[i] for i in range(len(series) - 1)]
+  reversals = 0
+  prev_sign = 0
+  for d in diffs:
+    if abs(d) <= eps:
+      continue
+    s = 1 if d > 0 else -1
+    if prev_sign != 0 and s != prev_sign:
+      reversals += 1
+    prev_sign = s
+  return reversals
 
 
 class TestSpeedLeadScale(unittest.TestCase):
@@ -48,11 +65,14 @@ class TestSoftDeadband(unittest.TestCase):
     assert soft_deadband(0.0) == 0.0
     assert soft_deadband(RATE_DEADBAND_DPS) == 0.0
     assert soft_deadband(-RATE_DEADBAND_DPS) == 0.0
-    assert soft_deadband(1.5) == 0.0
+    assert soft_deadband(3.0) == 0.0
+    assert soft_deadband(5.9) == 0.0
 
-  def test_excess_passed(self):
+  def test_excess_passed_continuously(self):
     assert soft_deadband(RATE_DEADBAND_DPS + 3.0) == 3.0
     assert soft_deadband(-(RATE_DEADBAND_DPS + 5.0)) == -5.0
+    # Soft knee: just above deadband is tiny, not a step discontinuity
+    assert abs(soft_deadband(RATE_DEADBAND_DPS + 0.01) - 0.01) < 1e-12
 
 
 class TestRivianLatLeadNominal(unittest.TestCase):
@@ -62,27 +82,34 @@ class TestRivianLatLeadNominal(unittest.TestCase):
     assert out == 10.0
     assert lead.lead_deg == 0.0
 
-  def test_active_mid_speed_turn_applies_lead(self):
+  def test_sustained_mid_speed_turn_slews_toward_clamp(self):
+    """Sustained high rate eventually reaches ±3° clamp via filtered+slewed path."""
     lead = RivianLatLead(dt=DT_DEFAULT)
-    # Seed
-    lead.update(0.0, v_ego=12.0, lat_active=True)
-    # Step desired angle: 0 → 5 deg in one frame = 500 deg/s raw rate
-    # After deadband: 500 - 2 = 498; lead = 0.10 * 498 = 49.8 → clamped to 3.0
-    out = lead.update(5.0, v_ego=12.0, lat_active=True)
-    assert out == 5.0 + LEAD_ANGLE_MAX_DEG
-    assert lead.lead_deg == LEAD_ANGLE_MAX_DEG
+    angle = 0.0
+    lead.update(angle, v_ego=12.0, lat_active=True)
+    rate = 40.0  # deg/s — well above 6 dps deadband after filter settles
+    max_step = LEAD_SLEW_RATE_DPS * DT_DEFAULT + 1e-9
+    prev_lead = 0.0
+    for _ in range(120):
+      angle += rate * DT_DEFAULT
+      out = lead.update(angle, v_ego=12.0, lat_active=True)
+      assert abs(lead.lead_deg - prev_lead) <= max_step
+      assert abs(out - (angle + lead.lead_deg)) < 1e-9
+      prev_lead = lead.lead_deg
+    assert abs(lead.lead_deg - LEAD_ANGLE_MAX_DEG) < 1e-9
 
-  def test_gentle_rate_produces_proportional_lead(self):
+  def test_gentle_rate_produces_proportional_lead_after_settle(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=10.0, lat_active=True)
-    # 10 deg/s desired rate → excess 8 → lead = 0.10 * 8 = 0.8
-    rate = 10.0
-    angle += rate * DT_DEFAULT
-    out = lead.update(angle, v_ego=10.0, lat_active=True)
+    rate = 12.0  # filtered settles near 12; excess = 12 - 6 = 6 → target lead = 0.6
+    for _ in range(int(RATE_FILTER_TAU / DT_DEFAULT) * 8):
+      angle += rate * DT_DEFAULT
+      out = lead.update(angle, v_ego=10.0, lat_active=True)
     expected_lead = LEAD_GAIN_S * (rate - RATE_DEADBAND_DPS)
-    assert abs(lead.lead_deg - expected_lead) < 1e-9
-    assert abs(out - (angle + expected_lead)) < 1e-9
+    # Allow hold-band + filter settle tolerance
+    assert abs(lead.lead_deg - expected_lead) < 0.08
+    assert abs(out - (angle + lead.lead_deg)) < 1e-9
 
 
 class TestHighwayTaper(unittest.TestCase):
@@ -107,43 +134,117 @@ class TestStraightRoadDeadband(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=12.0, lat_active=True)
-    # 1.5 deg/s < 2.0 deadband
-    angle += 1.5 * DT_DEFAULT
-    out = lead.update(angle, v_ego=12.0, lat_active=True)
-    assert out == angle
+    # 3 deg/s << 6.0 deadband — even after filter settles, lead target is 0
+    for _ in range(100):
+      angle += 3.0 * DT_DEFAULT
+      out = lead.update(angle, v_ego=12.0, lat_active=True)
     assert lead.lead_deg == 0.0
+    assert out == angle
     assert lead.last_reason == "deadband"
 
   def test_exactly_at_deadband_zero(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
-    lead.update(0.0, v_ego=12.0, lat_active=True)
-    out = lead.update(RATE_DEADBAND_DPS * DT_DEFAULT, v_ego=12.0, lat_active=True)
+    angle = 0.0
+    lead.update(angle, v_ego=12.0, lat_active=True)
+    for _ in range(100):
+      angle += RATE_DEADBAND_DPS * DT_DEFAULT
+      out = lead.update(angle, v_ego=12.0, lat_active=True)
     assert lead.lead_deg == 0.0
-    assert out == RATE_DEADBAND_DPS * DT_DEFAULT
+    assert out == angle
 
 
-class TestHardClamp(unittest.TestCase):
+class TestHardClampAndSlew(unittest.TestCase):
   def test_lead_never_exceeds_3_deg(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
-    lead.update(0.0, v_ego=10.0, lat_active=True)
-    # Extreme rate
-    out = lead.update(90.0, v_ego=10.0, lat_active=True)
-    assert abs(lead.lead_deg) <= LEAD_ANGLE_MAX_DEG + 1e-12
-    assert out == 90.0 + math.copysign(LEAD_ANGLE_MAX_DEG, lead.lead_deg)
+    angle = 0.0
+    lead.update(angle, v_ego=10.0, lat_active=True)
+    for _ in range(300):
+      angle += 80.0 * DT_DEFAULT
+      out = lead.update(angle, v_ego=10.0, lat_active=True)
+      assert abs(lead.lead_deg) <= LEAD_ANGLE_MAX_DEG + 1e-12
+    assert abs(lead.lead_deg - LEAD_ANGLE_MAX_DEG) < 1e-9
+    assert abs(out - (angle + LEAD_ANGLE_MAX_DEG)) < 1e-9
 
   def test_negative_clamp(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
-    lead.update(0.0, v_ego=10.0, lat_active=True)
-    out = lead.update(-90.0, v_ego=10.0, lat_active=True)
-    assert lead.lead_deg == -LEAD_ANGLE_MAX_DEG
-    assert out == -90.0 - LEAD_ANGLE_MAX_DEG
+    angle = 0.0
+    lead.update(angle, v_ego=10.0, lat_active=True)
+    for _ in range(300):
+      angle -= 80.0 * DT_DEFAULT
+      out = lead.update(angle, v_ego=10.0, lat_active=True)
+    assert abs(lead.lead_deg - (-LEAD_ANGLE_MAX_DEG)) < 1e-9
+    assert abs(out - (angle - LEAD_ANGLE_MAX_DEG)) < 1e-9
+
+  def test_lead_slew_capped_per_tick(self):
+    lead = RivianLatLead(dt=DT_DEFAULT)
+    angle = 0.0
+    lead.update(angle, v_ego=10.0, lat_active=True)
+    max_step = LEAD_SLEW_RATE_DPS * DT_DEFAULT + 1e-9
+    prev = 0.0
+    for _ in range(40):
+      angle += 50.0 * DT_DEFAULT
+      lead.update(angle, v_ego=10.0, lat_active=True)
+      assert abs(lead.lead_deg - prev) <= max_step
+      prev = lead.lead_deg
+
+
+class TestNoisyQuantized100Hz(unittest.TestCase):
+  def test_noisy_ramp_zero_lead_reversals(self):
+    """±0.1° quantization jitter on a smooth 100 Hz ramp must not chatter the lead.
+
+    Replay of unfiltered 100 Hz dθ/dt blew direction reversals from 12 → 8546.
+    Filtered + deadbanded + slew-capped lead must produce 0 lead-sign reversals
+    and a smooth monotonic lead on a constant-rate ramp.
+    """
+    lead = RivianLatLead(dt=DT_DEFAULT)
+    true_rate = 15.0  # deg/s — above 6 dps deadband after filtering
+    n = 500
+    leads: list[float] = []
+    outs: list[float] = []
+    for i in range(n):
+      # Smooth ramp + ±0.1° quantization/model jitter (LSB chatter at 100 Hz)
+      t = i * DT_DEFAULT
+      true_angle = true_rate * t
+      jitter = 0.1 if (i % 2 == 0) else -0.1
+      noisy = true_angle + jitter
+      out = lead.update(noisy, v_ego=12.0, lat_active=True)
+      leads.append(lead.lead_deg)
+      outs.append(out)
+
+    # Skip seed + filter settle (~3τ) before measuring reversals
+    settle = int(3.0 * RATE_FILTER_TAU / DT_DEFAULT) + 5
+    settled_leads = leads[settle:]
+    assert _count_sign_reversals(settled_leads, eps=1e-6) == 0, (
+      f"lead chatter: {_count_sign_reversals(settled_leads, eps=1e-6)} reversals after settle"
+    )
+    # Lead should be non-negative and eventually near expected steady target
+    assert all(x >= -1e-9 for x in settled_leads)
+    # Steady target ≈ gain * (15 - 6) = 0.9, within slew/filter/hold tolerance
+    assert settled_leads[-1] > 0.5
+    assert settled_leads[-1] <= LEAD_ANGLE_MAX_DEG + 1e-9
+    # Monotonic non-decreasing lead after settle (hold band freezes residual ripple)
+    assert all(settled_leads[i + 1] + 1e-9 >= settled_leads[i]
+               for i in range(len(settled_leads) - 1))
+    assert len(outs) == n
+
+  def test_pure_jitter_on_straight_road_stays_zero(self):
+    """Stationary desired angle with ±0.1° chatter → lead stays 0 (deadband)."""
+    lead = RivianLatLead(dt=DT_DEFAULT)
+    for i in range(300):
+      noisy = 0.1 if (i % 2 == 0) else -0.1
+      out = lead.update(noisy, v_ego=12.0, lat_active=True)
+      assert abs(lead.lead_deg) < 1e-9
+      assert abs(out - noisy) < 1e-9
 
 
 class TestSafetyZeroEffect(unittest.TestCase):
   def test_not_lat_active_passthrough(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
-    lead.update(0.0, v_ego=10.0, lat_active=True)
-    lead.update(5.0, v_ego=10.0, lat_active=True)
+    angle = 0.0
+    lead.update(angle, v_ego=10.0, lat_active=True)
+    for _ in range(30):
+      angle += 20.0 * DT_DEFAULT
+      lead.update(angle, v_ego=10.0, lat_active=True)
     assert lead.lead_deg != 0.0
     out = lead.update(20.0, v_ego=10.0, lat_active=False)
     assert out == 20.0
@@ -152,8 +253,11 @@ class TestSafetyZeroEffect(unittest.TestCase):
 
   def test_steering_pressed_passthrough_and_reset(self):
     lead = RivianLatLead(dt=DT_DEFAULT)
-    lead.update(0.0, v_ego=10.0, lat_active=True)
-    lead.update(5.0, v_ego=10.0, lat_active=True)
+    angle = 0.0
+    lead.update(angle, v_ego=10.0, lat_active=True)
+    for _ in range(30):
+      angle += 20.0 * DT_DEFAULT
+      lead.update(angle, v_ego=10.0, lat_active=True)
     out = lead.update(20.0, v_ego=10.0, lat_active=True, steering_pressed=True)
     assert out == 20.0
     assert lead.lead_deg == 0.0
@@ -171,7 +275,6 @@ class TestEpsLimitsUntouched(unittest.TestCase):
     assert lim.STEER_ANGLE_MAX == 500
     assert lim.MAX_ANGLE_RATE == 2.5  # deg/10ms = 250 deg/s
     assert CarControllerParams.STEER_MAX == 250
-    # Lead clamp is far inside STEER_ANGLE_MAX
     assert LEAD_ANGLE_MAX_DEG <= 3.0
     assert LEAD_ANGLE_MAX_DEG < lim.STEER_ANGLE_MAX
 
