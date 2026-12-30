@@ -41,6 +41,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
+    # Keep Rivian comfort helpers on the same planner tick (SP init runs before self.dt is set)
+    if self.stopped_lead_glide is not None:
+      self.stopped_lead_glide.dt = dt
+    if self.cutin_anticipation is not None:
+      self.cutin_anticipation.dt = dt
     self.accel_boost = AccelBoost()
     self.set_speed_assist = SetSpeedAssist()
     self.curve_speed = CurveSpeed(dt)
@@ -136,6 +141,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    # Rivian comfort: early stopped-lead regen glide + adjacent cut-in (strictly min/decel-only).
+    # Runs before SCC-Vision exit slew so downward comfort cancels any upward release immediately.
+    self.output_a_target = float(self.apply_rivian_long_feel(self.output_a_target, sm))
     # SCC-Vision → cruise/MPC handoff: upward-only aTarget exit slew (never delays braking)
     long_override = bool(sm['carControl'].cruiseControl.override)
     self.output_a_target = float(self.apply_scc_vision_exit_slew(self.output_a_target, long_override=long_override))

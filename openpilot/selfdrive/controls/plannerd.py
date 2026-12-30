@@ -24,13 +24,15 @@ def main():
 
   gps_location_service = get_gps_location_service(params)
   # navInstruction/navRoute/GPS are optional — nav-guided fails safe when they're absent.
+  # radarTracks is optional so non-radar cars / radarUnavailable still plan; Rivian cut-in uses it when valid.
   # gps_location_service is already 'gpsLocation' or 'gpsLocationExternal', so dedupe.
   ignore_services = list(dict.fromkeys([
     "liveMapDataSP", "carStateSP", "selfdriveStateSP", gps_location_service,
     "navInstruction", "navRoute", "gpsLocation", "gpsLocationExternal",
+    "radarTracks",
   ]))
   sm_services = list(dict.fromkeys([
-    'carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
+    'carControl', 'carState', 'controlsState', 'radarState', 'radarTracks', 'modelV2', 'selfdriveState', 'vehicleParameters',
     'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service,
     'navInstruction', 'navRoute', 'gpsLocation', 'gpsLocationExternal',
   ]))
