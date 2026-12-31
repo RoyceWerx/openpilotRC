@@ -79,10 +79,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.geometry import (
   EXIT_SPEED_MIN,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_guided.slowdown import (
+  AGGRESSIVE_DECEL_M_S2,
   EXIT_GENTLE_FLOOR,
   EXIT_HEAVY_DECEL_M,
   EXIT_SLOWDOWN_START_M,
   EXIT_TARGET_SPEED,
+  MANEUVER_STABILITY_DWELL_S,
   RELEASE_ACCEL,
   RELEASE_RAMP_S,
   TARGET_ACCEL_MIN,
@@ -493,6 +495,75 @@ class TestNavSlowdown(OpenpilotTestCase):
     assert ctrl.output_v_target < 25.
     assert ctrl.output_a_target >= TARGET_ACCEL_MIN - 1e-6
     assert ctrl.target_speed > 0.
+
+  def test_maneuver_stability_dwell_blocks_transient_flip(self):
+    """Transient <0.8 s instruction flips must not command aTarget < -0.25 m/s²."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v_ego = 26.8  # ~60 mph
+    v_cruise = 30.0
+    # Seed a phantom left-turn flip for a few frames, then flip to right
+    for i in range(4):
+      dist = 120.0 - i * v_ego * DT_MDL
+      sm = FakeSM(DummyNav("turn", "left", dist), recv_time=99.5 + i * DT_MDL,
+                  car_state=DummyCarState(vEgo=v_ego))
+      ctrl.update(sm, True, False, v_ego, 0., v_cruise, now=100.0 + i * DT_MDL)
+      assert ctrl.output_a_target >= AGGRESSIVE_DECEL_M_S2 - 1e-6
+
+    # Flip to a different maneuver before dwell completes
+    for i in range(8):
+      dist = 118.0 - i * v_ego * DT_MDL
+      sm = FakeSM(DummyNav("turn", "right", dist), recv_time=100.0 + i * DT_MDL,
+                  car_state=DummyCarState(vEgo=v_ego))
+      ctrl.update(sm, True, False, v_ego, 0., v_cruise, now=100.5 + i * DT_MDL)
+      # Still under dwell after the flip — cannot stab TARGET_ACCEL_MIN
+      assert ctrl.output_a_target >= AGGRESSIVE_DECEL_M_S2 - 1e-6
+      assert ctrl._stability_elapsed_s + 1e-9 < MANEUVER_STABILITY_DWELL_S or \
+             ctrl.output_a_target >= AGGRESSIVE_DECEL_M_S2 - 1e-6
+
+  def test_maneuver_stability_dwell_allows_steady_turn(self):
+    """Steady approaching turn/roundabout after dwell gets full deceleration envelope."""
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v_ego = 20.0
+    v_cruise = 25.0
+    dwell_frames = int(MANEUVER_STABILITY_DWELL_S / DT_MDL) + 5
+    # Stay well inside the slowdown window with monotonically decreasing distance
+    dist = 140.0
+    for i in range(dwell_frames + 40):
+      dist = max(40.0, dist - v_ego * DT_MDL)
+      sm = FakeSM(DummyNav("turn", "right", dist), recv_time=99.5 + i * DT_MDL,
+                  car_state=DummyCarState(vEgo=v_ego))
+      ctrl.update(sm, True, False, v_ego, 0., v_cruise, now=100.0 + i * DT_MDL)
+
+    assert ctrl.is_active
+    assert ctrl._stability_elapsed_s + 1e-9 >= MANEUVER_STABILITY_DWELL_S
+    # After dwell + many jerk-limited frames, aggressive decel must be reachable
+    assert ctrl.output_a_target < AGGRESSIVE_DECEL_M_S2 - 1e-3
+    assert ctrl.output_a_target >= TARGET_ACCEL_MIN - 1e-6
+
+  def test_maneuver_stability_dwell_allows_steady_roundabout(self):
+    enable_nav_guided()
+    ctrl = NavGuidedSlowdown()
+    ctrl.enabled = True
+    ctrl.frame = 1
+    v_ego = 18.0
+    v_cruise = 22.0
+    dwell_frames = int(MANEUVER_STABILITY_DWELL_S / DT_MDL) + 5
+    dist = 130.0
+    for i in range(dwell_frames + 40):
+      dist = max(35.0, dist - v_ego * DT_MDL)
+      sm = FakeSM(DummyNav("roundabout", "right", dist), recv_time=99.5 + i * DT_MDL,
+                  car_state=DummyCarState(vEgo=v_ego))
+      ctrl.update(sm, True, False, v_ego, 0., v_cruise, now=100.0 + i * DT_MDL)
+
+    assert ctrl.is_active
+    assert ctrl._stability_elapsed_s + 1e-9 >= MANEUVER_STABILITY_DWELL_S
+    assert ctrl.output_a_target < AGGRESSIVE_DECEL_M_S2 - 1e-3
 
 
 class TestNavDesire(OpenpilotTestCase):

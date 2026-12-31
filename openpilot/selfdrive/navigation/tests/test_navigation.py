@@ -462,20 +462,33 @@ class TestRouteEngine(unittest.TestCase):
     self.assertFalse(self.last_message('navInstruction').valid)
 
   def test_gps_source(self):
-    fixes = {'gpsLocation': SimpleNamespace(hasFix=True, latitude=1, longitude=1, bearingDeg=180),
-             'gpsLocationExternal': SimpleNamespace(hasFix=True, latitude=2, longitude=2, bearingDeg=0)}
+    # Start near the first fix so the teleport gate does not hold a continent-scale jump
+    self.engine.last_position, self.engine.last_bearing = (1.0, 1.0), 180
+    fixes = {
+      'gpsLocation': SimpleNamespace(
+        hasFix=True, latitude=1.0001, longitude=1.0001, bearingDeg=180,
+        horizontalAccuracy=5.0, speed=10.0,
+      ),
+      'gpsLocationExternal': SimpleNamespace(
+        hasFix=True, latitude=1.0002, longitude=1.0002, bearingDeg=0,
+        horizontalAccuracy=5.0, speed=10.0,
+      ),
+    }
     self.sm.__getitem__.side_effect = fixes.get
     self.sm.logMonoTime = {'gpsLocation': 2, 'gpsLocationExternal': 1}  # replayed logs are judged by receipt time
     with patch('requests.get', return_value=self.response):
       self.engine.update()
-      self.assertEqual((self.engine.last_position, self.engine.last_bearing), ((1, 1), 180))  # the newest fix wins
+      self.assertEqual((self.engine.last_position, self.engine.last_bearing), ((1.0001, 1.0001), 180))
       self.sm.valid['gpsLocation'] = False
       self.engine.update()
-      self.assertEqual(self.engine.last_position, (2, 2))  # unless it is invalid
-      fixes['gpsLocationExternal'] = SimpleNamespace(hasFix=True, latitude=3, longitude=3, bearingDeg=0)
+      self.assertEqual(self.engine.last_position, (1.0002, 1.0002))  # unless it is invalid
+      fixes['gpsLocationExternal'] = SimpleNamespace(
+        hasFix=True, latitude=1.0003, longitude=1.0003, bearingDeg=0,
+        horizontalAccuracy=5.0, speed=10.0,
+      )
       self.sm.recv_time = dict.fromkeys(self.sm.valid, time.monotonic() - 3)  # or stale
       self.engine.update()
-      self.assertEqual(self.engine.last_position, (2, 2))
+      self.assertEqual(self.engine.last_position, (1.0002, 1.0002))
 
   def test_new_destination_skips_hold(self):
     with patch('requests.get', return_value=self.response) as get:
@@ -860,8 +873,8 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
         self.engine.deviation_recompute_hold = 0
       self.assertEqual(get.call_count, 1)
 
-      # Genuine Rivian polyline change clears the stall and rematches
-      alt_pts = [(lat, 0.0002) for lat, _ in pts]  # slight east shift of Rivian line
+      # Genuine Rivian corridor change (>30 m ahead XT) clears the stall and rematches
+      alt_pts = [(lat, 0.0005) for lat, _ in pts]  # ~55 m east of Rivian line
       alt = self._encode_latlon(alt_pts)
       rivian_rm.write_nav_route_handoff(
         self.route_file, polyline=alt, destination=dest, updated_at=self.NOW, stop_index=0,

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -21,7 +22,7 @@ def _install_navd_stubs():
     "openpilot.cereal.messaging": MagicMock(),
     "openpilot.common.api": MagicMock(API_HOST="https://example.test", Api=MagicMock()),
     "openpilot.common.params": MagicMock(Params=MagicMock),
-    "openpilot.common.realtime": MagicMock(Ratekeeper=MagicMock),
+    "openpilot.common.realtime": MagicMock(DT_MDL=0.05, Ratekeeper=MagicMock),
     "openpilot.common.swaglog": MagicMock(cloudlog=MagicMock()),
     "openpilot.selfdrive.navigation.helpers": MagicMock(latest_gps_source=MagicMock(return_value=None)),
   }
@@ -117,7 +118,8 @@ class TestRematchStall(unittest.TestCase):
         self.engine.deviation_recompute_hold = 0
       self.assertEqual(get.call_count, 1)
 
-      alt_pts = [(lat, 0.0002) for lat, _ in pts]
+      # Genuine Rivian corridor change (>30 m ahead XT) clears the stall and rematches
+      alt_pts = [(lat, 0.0005) for lat, _ in pts]  # ~55 m east
       alt = _encode_latlon(alt_pts)
       rivian_rm.write_nav_route_handoff(
         self.route_file, polyline=alt, destination=dest, updated_at=NOW, stop_index=0,
@@ -125,6 +127,83 @@ class TestRematchStall(unittest.TestCase):
       self.engine.polyline_recompute_hold = 0
       self.engine.recompute_route(gps_ok=True)
       self.assertGreaterEqual(get.call_count, 2)
+      self.assertIsNone(self.engine._rematch_stalled_hash)
+
+  def test_same_corridor_prefix_trim_preserves_stall_and_skips_force_polyline(self):
+    """Rivian progress refresh (prefix-trim) must not clear stall or force_polyline."""
+    pts = [(i * 50.0 / 111320.0, 0.0) for i in range(40)]
+    encoded = _encode_latlon(pts)
+    dest = {"latitude": pts[-1][0], "longitude": 0.0}
+    self.values["NavDestination"] = dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=encoded, destination=dest, updated_at=NOW, stop_index=0,
+    )
+    self.engine.last_position = (0.0, pts[15][0])
+    self.engine._v_ego_ms = 12.0
+    drifted = mapbox_response([
+      {"geometry": {"coordinates": [[0.00085, lat] for lat, _ in pts]}, "distance": 2000,
+       "duration": 120, "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=drifted), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=NOW):
+      self.engine.calculate_route((0.0, pts[-1][0]), stop_index=0)
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_RIVIAN)
+    self.engine.deviation_recompute_hold = 0
+    self.engine.recompute_hold = 99
+    self.engine.polyline_recompute_hold = 99
+
+    with patch("requests.get", return_value=drifted) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=NOW):
+      for _ in range(rivian_rm.DEVIATION_COUNTER_MIN + 1):
+        self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 1)
+      stalled = self.engine._rematch_stalled_hash
+      self.assertEqual(stalled, rivian_rm.polyline_hash(encoded))
+      step_before = self.engine.step_idx
+
+      # Same corridor, prefix-trimmed ahead of ego — new hash, same ahead geometry
+      trimmed = _encode_latlon(pts[10:])
+      self.assertNotEqual(rivian_rm.polyline_hash(trimmed), stalled)
+      rivian_rm.write_nav_route_handoff(
+        self.route_file, polyline=trimmed, destination=dest, updated_at=NOW, stop_index=0,
+      )
+      self.engine.polyline_recompute_hold = 0
+      self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 1)  # no force_polyline / Directions
+      self.assertEqual(self.engine._rematch_stalled_hash, rivian_rm.polyline_hash(trimmed))
+      self.assertEqual(self.engine.requested_polyline_hash, rivian_rm.polyline_hash(trimmed))
+      self.assertEqual(self.engine.step_idx, step_before)
+
+  def test_genuine_reroute_clears_stall_when_ahead_xt_exceeds_threshold(self):
+    pts = [(i * 50.0 / 111320.0, 0.0) for i in range(40)]
+    encoded = _encode_latlon(pts)
+    dest = {"latitude": pts[-1][0], "longitude": 0.0}
+    self.values["NavDestination"] = dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=encoded, destination=dest, updated_at=NOW, stop_index=0,
+    )
+    self.engine.last_position = (0.0, pts[5][0])
+    self.engine._v_ego_ms = 12.0
+    drifted = mapbox_response([
+      {"geometry": {"coordinates": [[0.00085, lat] for lat, _ in pts]}, "distance": 2000,
+       "duration": 120, "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=drifted), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=NOW):
+      self.engine.calculate_route((0.0, pts[-1][0]), stop_index=0)
+    self.engine._rematch_stalled_hash = rivian_rm.polyline_hash(encoded)
+    self.engine.requested_polyline_hash = rivian_rm.polyline_hash(encoded)
+    self.engine.polyline_recompute_hold = 0
+    self.engine.recompute_hold = 99
+
+    alt = _encode_latlon([(lat, 0.0005) for lat, _ in pts])  # ~55 m east
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=alt, destination=dest, updated_at=NOW, stop_index=0,
+    )
+    with patch("requests.get", return_value=drifted) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=NOW):
+      self.engine.recompute_route(gps_ok=True)
+      self.assertGreaterEqual(get.call_count, 1)
       self.assertIsNone(self.engine._rematch_stalled_hash)
 
   def test_already_driven_matched_divergence_does_not_rematch(self):
@@ -165,6 +244,77 @@ class TestRematchStall(unittest.TestCase):
         self.engine.deviation_recompute_hold = 0
       self.assertEqual(get.call_count, 0)
       self.assertIsNone(self.engine._rematch_stalled_hash)
+
+
+class TestGpsSanityGate(unittest.TestCase):
+  def setUp(self):
+    self.tmpdir = tempfile.TemporaryDirectory()
+    self.route_file = str(Path(self.tmpdir.name) / "rivian_nav_route.json")
+    self.values: dict = {}
+    params = MagicMock()
+    params.get.side_effect = self.values.get
+    params.remove.side_effect = lambda key: self.values.pop(key, None)
+    params.put.side_effect = lambda key, value, block=True: self.values.__setitem__(key, value)
+    with patch("openpilot.selfdrive.navigation.navd.Api") as api:
+      api.return_value.get_token.return_value = "tok"
+      self.engine = RouteEngine(
+        MagicMock(), MagicMock(), params=params, rivian_route_file=self.route_file,
+      )
+    self.engine.last_position = (0.0, 0.0)
+    self.engine.last_bearing = 90.0
+    self.engine._v_ego_ms = 20.0
+    self.engine._gps_prev_mono = 1000.0
+
+  def tearDown(self):
+    self.tmpdir.cleanup()
+
+  @staticmethod
+  def _gps(*, lat, lon, has_fix=True, hacc=5.0, speed=20.0, bearing=90.0):
+    return SimpleNamespace(
+      hasFix=has_fix, latitude=lat, longitude=lon, bearingDeg=bearing,
+      horizontalAccuracy=hacc, speed=speed,
+    )
+
+  def test_rejects_has_fix_false(self):
+    ok = self.engine._accept_gps_fix(
+      self._gps(lat=0.0, lon=0.0, has_fix=False), now_mono=1001.0,
+    )
+    self.assertFalse(ok)
+    self.assertEqual(self.engine.last_position, (0.0, 0.0))
+
+  def test_rejects_poor_horizontal_accuracy(self):
+    ok = self.engine._accept_gps_fix(
+      self._gps(lat=0.0001, lon=0.0, hacc=367.5), now_mono=1001.0,
+    )
+    self.assertFalse(ok)
+    self.assertEqual(self.engine.last_position, (0.0, 0.0))
+
+  def test_holds_156m_teleport_until_three_consistent_fixes(self):
+    # ~156 m north at equator
+    teleport_lat = 156.0 / 111320.0
+    for i in range(2):
+      ok = self.engine._accept_gps_fix(
+        self._gps(lat=teleport_lat, lon=0.0), now_mono=1001.0 + i,
+      )
+      self.assertFalse(ok)
+      self.assertEqual(self.engine.last_position, (0.0, 0.0))
+      self.assertEqual(self.engine._gps_candidate_count, i + 1)
+
+    ok = self.engine._accept_gps_fix(
+      self._gps(lat=teleport_lat, lon=0.0), now_mono=1003.0,
+    )
+    self.assertTrue(ok)
+    self.assertAlmostEqual(self.engine.last_position[1], teleport_lat, places=7)
+    self.assertIsNone(self.engine._gps_candidate)
+
+  def test_accepts_normal_driving_fix(self):
+    # ~20 m north in 1 s at 20 m/s — well under the jump threshold
+    lat = 20.0 / 111320.0
+    ok = self.engine._accept_gps_fix(
+      self._gps(lat=lat, lon=0.0, speed=20.0), now_mono=1001.0,
+    )
+    self.assertTrue(ok)
+    self.assertAlmostEqual(self.engine.last_position[1], lat, places=7)
 
 
 if __name__ == "__main__":
