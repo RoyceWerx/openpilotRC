@@ -29,15 +29,17 @@ const int SEGMENT_LENGTH = LOGGERD_TEST ? atoi(getenv("LOGGERD_SEGMENT_LENGTH"))
 inline int livestream_width() {
   switch (Hardware::get_device_type()) {
     case cereal::InitData::DeviceType::TIZI: return 1152;
-    case cereal::InitData::DeviceType::MICI: return 1280;
+    // comma four (MICI) OS04C10 fcamera is natively 1344×760 after out_scale=2
+    // (2688×1520). Stream at that size so RiView AR overlays align 1:1.
+    case cereal::InitData::DeviceType::MICI: return 1344;
     default: return -1;
   }
 }
 
 inline int livestream_height() {
   switch (Hardware::get_device_type()) {
-    case cereal::InitData::DeviceType::TIZI:
-    case cereal::InitData::DeviceType::MICI: return 720;
+    case cereal::InitData::DeviceType::TIZI: return 720;
+    case cereal::InitData::DeviceType::MICI: return 760;
     default: return -1;
   }
 }
@@ -64,8 +66,10 @@ struct EncoderSettings {
   }
 
   static EncoderSettings StreamEncoderSettings() {
-    int _stream_bitrate = getenv("STREAM_BITRATE") ? atoi(getenv("STREAM_BITRATE")) : 5'000'000;
-    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = _stream_bitrate , .gop_size = 5};
+    // Default ~8 Mbps for local Wi-Fi tablets; STREAM_BITRATE still overrides.
+    // GOP 10 (~2 Hz IDR at 20 fps): sharper detail than every-5 without slow WebRTC joins.
+    int _stream_bitrate = getenv("STREAM_BITRATE") ? atoi(getenv("STREAM_BITRATE")) : 8'000'000;
+    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = _stream_bitrate, .gop_size = 10};
   }
 };
 

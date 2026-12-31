@@ -203,10 +203,93 @@ def test_jetlink_telemetry_missing_model_safe_defaults():
   assert out["frameTimeMs"] == 0.0
   assert out["drops"] == 0.0
   assert out["transport"] == ""
+  # Identity fields stay absent when unknown (older APKs ignore extras)
+  assert "onnxSha256" not in out
+  assert "planSha8" not in out
+  assert "slot" not in out
   # Backward-compatible: dropping any new key still serializes
   slim_old = {k: v for k, v in out.items() if k not in ("transport", "drops")}
   import json
   json.dumps(slim_old)
+
+
+def test_jetlink_model_identity_from_spec_and_bundle():
+  onnx = "2089c5c2" + "ab" * 28  # 64 hex chars
+  plan = "5fb58202" + "cd" * 28
+  identity = opview_slim.jetlink_model_identity(
+    {"sha256": onnx, "ready": True, "planSha": plan, "slot": "a"},
+    {"displayName": "Springbock LoRA v7", "ref": "lora-v7", "onnx_sha256": "deadbeef" * 8},
+  )
+  assert identity["onnxSha256"] == onnx.lower()
+  assert identity["onnx_sha256"] == onnx.lower()
+  assert identity["planSha8"] == plan.lower()[:8]
+  assert identity["plan_sha8"] == "5fb58202"
+  assert identity["planSha"] == plan.lower()
+  assert identity["slot"] == "a"
+
+  # Bundle fills onnx + slot when JetlinkSpec is empty
+  from_bundle = opview_slim.jetlink_model_identity(
+    None,
+    {
+      "displayName": "Springbock LoRA v7",
+      "ref": "lora-v7",
+      "models": [{"artifact": {"downloadUri": {"sha256": onnx}}}],
+    },
+  )
+  assert from_bundle["onnxSha256"] == onnx.lower()
+  assert from_bundle["slot"] == "lora-v7"
+  assert "planSha8" not in from_bundle
+
+
+def test_jetlink_telemetry_includes_hash_and_slot_when_big_active():
+  class FakeModel:
+    big = True
+    modelExecutionTime = 0.021
+    frameDropPerc = 0.0
+
+  onnx = "2089c5c2" + "11" * 28
+  plan = "5fb58202abcdef"
+  identity = {
+    "onnxSha256": onnx,
+    "onnx_sha256": onnx,
+    "planSha8": plan[:8],
+    "plan_sha8": plan[:8],
+    "planSha": plan,
+    "plan_sha": plan,
+    "slot": "lora-v7",
+    "activeModelTag": "Springbock LoRA v7",
+  }
+  out = opview_slim.jetlink_telemetry(
+    FakeModel(),
+    big_model_name="Springbock Model",
+    link_on=True,
+    model_identity=identity,
+  )
+  assert out["bigActive"] is True
+  assert out["modelName"] == "Springbock"
+  assert out["onnxSha256"] == onnx
+  assert out["planSha8"] == "5fb58202"
+  assert out["slot"] == "lora-v7"
+  assert out["activeModelTag"] == "Springbock LoRA v7"
+  # Existing fields preserved
+  assert set(out) >= {"bigActive", "fallbackActive", "modelName", "frameTimeMs", "drops", "transport"}
+  json.dumps(out)
+
+
+def test_jetlink_telemetry_omits_identity_on_fallback():
+  class FakeModel:
+    big = False
+    modelExecutionTime = 0.01
+    frameDropPerc = 0.0
+
+  out = opview_slim.jetlink_telemetry(
+    FakeModel(),
+    link_on=True,
+    model_identity={"onnxSha256": "a" * 64, "slot": "lora-v7"},
+  )
+  assert out["fallbackActive"] is True
+  assert "onnxSha256" not in out
+  assert "slot" not in out
 
 
 def test_jetlink_slim_service_passthrough():

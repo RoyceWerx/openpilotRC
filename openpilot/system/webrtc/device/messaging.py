@@ -95,8 +95,9 @@ class CerealOutgoingMessageProxy:
     self._car: dict[str, Any] | None = None
     self._live_mtime: float | None = None
     self._can = messaging.sub_sock("can", conflate=True) if opview else None  # only the newest, for the power split
-    # Jetlink / Springbock badge: cache ModelManager names (params JSON), refresh slowly
+    # Jetlink / Springbock badge: cache ModelManager names + identity (params JSON), refresh slowly
     self._jetlink_names: tuple[str | None, str | None] = (None, None)
+    self._jetlink_identity: dict[str, str] = {}
     self._jetlink_names_at: float = 0.0
     # Optional Jetlink detections UDP relay (opview only; silent when unbound / stale)
     self._jetlink_detections: JetlinkDetectionsReceiver | None = None
@@ -214,19 +215,42 @@ class CerealOutgoingMessageProxy:
       data["routeSource"] = handoff["routeSource"]
     self._send("rivianState", data, time.monotonic_ns())
 
-  def _jetlink_model_names(self, now: float) -> tuple[str | None, str | None]:
-    """(big_name, fallback_name) from ModelManager params; cached ~2 s to avoid hot-loop JSON."""
+  def _refresh_jetlink_params(self, now: float) -> None:
+    """Refresh ModelManager names + JetlinkSpec identity; cached ~2 s (no hot-path JSON)."""
     if now - self._jetlink_names_at < 2.0 and self._jetlink_names_at > 0.0:
-      return self._jetlink_names
+      return
     big_name = fallback_name = None
+    identity: dict[str, str] = {}
     try:
-      big_name = opview_slim._bundle_display_name(self.params.get("ModelManager_ActiveBundleChestnut"))
-      fallback_name = opview_slim._bundle_display_name(self.params.get("ModelManager_ActiveBundle"))
+      big_bundle = self.params.get("ModelManager_ActiveBundleChestnut")
+      fallback_bundle = self.params.get("ModelManager_ActiveBundle")
+      big_name = opview_slim._bundle_display_name(big_bundle)
+      fallback_name = opview_slim._bundle_display_name(fallback_bundle)
+      spec = self.params.get("JetlinkSpec")
+      identity = opview_slim.jetlink_model_identity(spec, big_bundle)
+      # Prefer a specific tag when the chestnut display name is more than the stock label
+      if isinstance(big_name, str) and big_name.strip():
+        tag = big_name.strip()
+        if tag.lower().endswith(" model"):
+          tag = tag[: -len(" model")].strip() or tag
+        if tag and tag != opview_slim.JETLINK_BIG_MODEL_DEFAULT:
+          identity.setdefault("activeModelTag", tag)
+          identity.setdefault("activeModel", tag)
     except Exception:
       pass
     self._jetlink_names = (big_name, fallback_name)
+    self._jetlink_identity = identity
     self._jetlink_names_at = now
+
+  def _jetlink_model_names(self, now: float) -> tuple[str | None, str | None]:
+    """(big_name, fallback_name) from ModelManager params; cached ~2 s to avoid hot-loop JSON."""
+    self._refresh_jetlink_params(now)
     return self._jetlink_names
+
+  def _jetlink_model_identity(self, now: float) -> dict[str, str]:
+    """onnx / plan / slot identity for RiView; same cache as model names."""
+    self._refresh_jetlink_params(now)
+    return self._jetlink_identity
 
   def _maybe_send_jetlink(self, now: float) -> None:
     """Synthetic `jetlink` health for RiView (Springbock USB 3 vs Chronos fallback)."""
@@ -242,6 +266,7 @@ class CerealOutgoingMessageProxy:
     except Exception:
       model = None
     big_name, fallback_name = self._jetlink_model_names(now)
+    identity = self._jetlink_model_identity(now)
     try:
       link_on = bool(jetlink_adapter.link_on())
     except Exception:
@@ -251,6 +276,7 @@ class CerealOutgoingMessageProxy:
       big_model_name=big_name,
       fallback_model_name=fallback_name,
       link_on=link_on,
+      model_identity=identity,
     )
     self._last_sent["jetlink"] = now
     self._send("jetlink", data, mono)
