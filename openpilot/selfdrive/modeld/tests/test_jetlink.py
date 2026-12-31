@@ -55,15 +55,54 @@ def test_link_on_reads_the_setting(tmp_path, monkeypatch):
   assert os.environ['PARAMS_ROOT'] == str(tmp_path)
 
 
-def test_mads_counts_as_in_control():
+def _sm(*, v_ego=0.0, standstill=False, brake_pressed=False, mads=False,
+        stock_enabled=False, lat_active=False, long_active=False, selfdrive_active=False):
   from types import SimpleNamespace as N
+  return {
+    'carState': N(vEgo=v_ego, standstill=standstill, brakePressed=brake_pressed),
+    'carControl': N(enabled=stock_enabled, latActive=lat_active, longActive=long_active),
+    'selfdriveState': N(enabled=stock_enabled, active=selfdrive_active),
+    'selfdriveStateSP': N(mads=N(enabled=mads)),
+  }
+
+
+def test_mads_counts_as_in_control():
   adapter = jetlink_adapter.adapter()
-  off = {'carState': N(), 'carControl': N(enabled=False, latActive=False, longActive=False),
-         'selfdriveState': N(enabled=False, active=False), 'selfdriveStateSP': N(mads=N(enabled=False))}
   assert 'selfdriveStateSP' in adapter.IN_CONTROL_SERVICES
-  assert not adapter.engaged(off)
-  assert adapter.engaged(off | {'selfdriveStateSP': N(mads=N(enabled=True))})  # MADS armed or paused
-  assert adapter.engaged(off | {'carControl': N(enabled=False, latActive=True, longActive=False)})
+  # Parked, nothing on: swap allowed (initial join / MADS fully cancelled)
+  assert not adapter.engaged(_sm())
+  # MADS armed/paused while stopped without brake still blocks
+  assert adapter.engaged(_sm(mads=True))
+  # Stock lateral active blocks
+  assert adapter.engaged(_sm(lat_active=True))
+
+
+@pytest.mark.parametrize(
+  'kwargs, expect_engaged, note',
+  [
+    # Moving always blocks — even with MADS off and stock off
+    (dict(v_ego=5.0, mads=False), True, 'moving blocks swap'),
+    (dict(v_ego=5.0, mads=True), True, 'moving + MADS blocks'),
+    (dict(v_ego=0.1, mads=False), True, 'vEgo at threshold blocks'),
+    (dict(v_ego=0.1, mads=True, standstill=False, brake_pressed=True), True, 'creeping with brake still moving'),
+    # Stock engagement always blocks, including at a stop with brake
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, stock_enabled=True, mads=False), True, 'stock enabled'),
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, lat_active=True, mads=True), True, 'stock lat + MADS'),
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, selfdrive_active=True), True, 'selfdrive active'),
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, long_active=True), True, 'stock long active'),
+    # Confirmed full stop + brake: allow re-promote even with MADS armed
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, mads=True), False, 'stop+brake allows MADS rejoin'),
+    (dict(v_ego=0.05, standstill=True, brake_pressed=True, mads=True), False, 'near-zero + standstill + brake'),
+    (dict(v_ego=0.0, standstill=True, brake_pressed=True, mads=False), False, 'stop+brake MADS off'),
+    # Stopped without the full window: MADS still blocks; MADS off allows
+    (dict(v_ego=0.0, standstill=True, brake_pressed=False, mads=True), True, 'standstill no brake + MADS'),
+    (dict(v_ego=0.0, standstill=False, brake_pressed=True, mads=True), True, 'brake but not standstill + MADS'),
+    (dict(v_ego=0.0, standstill=True, brake_pressed=False, mads=False), False, 'standstill no brake MADS off'),
+  ],
+)
+def test_adapter_engaged_matrix(kwargs, expect_engaged, note):
+  adapter = jetlink_adapter.adapter()
+  assert adapter.engaged(_sm(**kwargs)) is expect_engaged, note
 
 
 def _model_output(curvature: float, accel: float):

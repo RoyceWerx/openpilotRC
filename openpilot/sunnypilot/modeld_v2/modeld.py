@@ -31,8 +31,8 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected
 from openpilot import jetlink_adapter
-from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
+from openpilot.selfdrive.modeld.lag_attribution import FrameDropTrackers
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
@@ -367,11 +367,11 @@ def main(demo=False):
   publish_state = PublishState()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 
-  # setup filter to track dropped frames
-  frame_dropped_filter = FirstOrderFilter(0., 10., 1. / model.constants.MODEL_FREQ)
+  # Dual drop trackers: modelV2 stays honest for selfdrived; Jetlink gets attributed lag only
+  drop_trackers = FrameDropTrackers(model.constants.MODEL_FREQ)
   frame_id = 0
   last_vipc_frame_id = 0
-  run_count = 0
+  prev_model_execution_time = None
 
   model_transform_main = np.zeros((3, 3), dtype=np.float32)
   model_transform_extra = np.zeros((3, 3), dtype=np.float32)
@@ -403,6 +403,7 @@ def main(demo=False):
   blendful_enabled = False
 
   while True:
+    recv_t0 = time.perf_counter()
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
     while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
       buf_main = vipc_client_main.recv()
@@ -435,6 +436,8 @@ def main(demo=False):
       buf_extra = buf_main
       meta_extra = meta_main
 
+    recv_wait_s = time.perf_counter() - recv_t0
+
     sm.update(0)
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
@@ -464,16 +467,11 @@ def main(demo=False):
     if desire >= 0 and desire < model.constants.DESIRE_LEN:
       vec_desire[desire] = 1
 
-    # tracked dropped frames
+    # tracked dropped frames: modelV2 honest; Jetlink attributed (camera stall ≠ model lag)
     vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
-    frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
-    if run_count < 10: # let frame drops warm up
-      frame_dropped_filter.x = 0.
-      frames_dropped = 0.
-    run_count = run_count + 1
-
-    frame_drop_ratio = frames_dropped / (1 + frames_dropped)
-    model.frame_drop_ratio = frame_drop_ratio  # Jetlink hands a lagging big model back on it
+    frame_drop_ratio, jetlink_drop_ratio = drop_trackers.update(
+      vipc_dropped_frames, recv_wait_s, prev_model_execution_time)
+    model.frame_drop_ratio = jetlink_drop_ratio  # Jetlink hands a lagging big model back on it
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -504,7 +502,7 @@ def main(demo=False):
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
-                       run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
+                       drop_trackers.run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
     except Exception:
       if not model.chestnut:
@@ -515,12 +513,13 @@ def main(demo=False):
       model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
-      run_count = 0
+      drop_trackers.reset_warmup()
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+    prev_model_execution_time = model_execution_time
     if HOOKS.handed_over(model):  # a swap or hand-back stalls a frame or two: restart the drop filter's warmup
-      run_count = 0
+      drop_trackers.reset_warmup()
 
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')
