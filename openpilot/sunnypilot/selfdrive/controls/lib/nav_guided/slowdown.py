@@ -250,6 +250,7 @@ class NavGuidedSlowdown:
     self._releasing = False
     self._release_elapsed_s = 0.0
     self._release_v0 = V_CRUISE_UNSET
+    self._approach_start_m = None
 
     # HUD / cereal status
     self.awaiting_confirm = False
@@ -382,6 +383,7 @@ class NavGuidedSlowdown:
     return in_window
 
   def _reset_output(self) -> None:
+    self._approach_start_m = None
     self.v_target = V_CRUISE_UNSET
     self.a_target = 0.0
     self._prev_a_cmd = 0.0
@@ -400,6 +402,8 @@ class NavGuidedSlowdown:
     """Multi-frame ease-out ramp toward cruise. Returns True while still releasing."""
     if not (self.is_active or self._releasing):
       return False
+    # Drop approach latch immediately — never hold start_m across a release.
+    self._approach_start_m = None
     if v_ego + 0.8 >= v_cruise:
       self._reset_output()
       return False
@@ -645,6 +649,7 @@ class NavGuidedSlowdown:
       self._in_desire_window = False
       self._pre_action.reset()
       self._reset_maneuver_stability()
+      self._approach_start_m = None
 
     recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
     if recv <= 0.0:
@@ -664,6 +669,7 @@ class NavGuidedSlowdown:
       self._frozen.reset()
       self._in_desire_window = False
       self._pre_action.reset()
+      self._approach_start_m = None
 
     # Frozen-distance guard samples *raw* navd ticks only (not coasted estimates)
     if is_raw_tick:
@@ -751,6 +757,13 @@ class NavGuidedSlowdown:
       self._reset_output()
       return
 
+    # Keep an already-started turn approach latched. The sampled turn angle can
+    # cross the 45/70 deg classification boundaries, and slowing down itself
+    # shrinks the speed-dependent start window. Safety exits above are unchanged.
+    if maneuver.kind in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT) and self.is_active \
+        and self._approach_start_m is not None:
+      start_m = max(start_m, self._approach_start_m)
+
     self._update_hud(maneuver, distance, v_maneuver, CS, lanes=lanes,
                      geometry=geom, left_edge=left_edge, right_edge=right_edge)
 
@@ -778,6 +791,8 @@ class NavGuidedSlowdown:
       if self.is_active or self._releasing:
         if self._begin_or_continue_release(v_ego, v_cruise):
           return
+      # Reached turn speed / soft exit — drop approach latch with the release.
+      self._approach_start_m = None
       self.output_v_target = V_CRUISE_UNSET
       self.output_a_target = 0.0
       self.is_active = False
@@ -798,3 +813,7 @@ class NavGuidedSlowdown:
     self.is_active = True
     self.output_v_target = v_t
     self.output_a_target = a_t
+    if maneuver.kind in (NavManeuverKind.TURN, NavManeuverKind.ROUNDABOUT):
+      self._approach_start_m = float(start_m)
+    else:
+      self._approach_start_m = None

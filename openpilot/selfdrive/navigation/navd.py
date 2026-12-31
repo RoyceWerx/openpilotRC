@@ -16,7 +16,8 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, local_meters
 from openpilot.selfdrive.navigation.rivian_route_match import (
   DEVIATION_COUNTER_MIN, NAV_ROUTE_FILE, ROUTE_SOURCE_FALLBACK, ROUTE_SOURCE_RIVIAN,
-  bearings_param, max_cross_track_m, read_nav_route_handoff, rematch_failed_to_improve,
+  EGO_OFF_RIVIAN_M, bearings_param, ego_distance_to_rivian_m,
+  max_cross_track_m, read_nav_route_handoff,
   route_deviation_needs_rematch, sample_constrained_coordinates,
   sample_dense_rematch_coordinates, update_route_source, validate_handoff,
   waypoints_param,
@@ -236,6 +237,8 @@ class RouteEngine:
     # Polyline hash for which a dense rematch failed to improve XT (suppress rematch thrash)
     self._rematch_stalled_hash: str | None = None
     self._pending_rematch_xt: float | None = None  # XT at the moment a dense rematch was forced
+    self._dense_rematch_done = False  # one dense rematch per Rivian corridor
+    self._dense_rematch_xt: float | None = None
     self._v_ego_ms: float | None = None
     # Last Rivian Google Maps points [(lat, lon), ...] used for matching / same-corridor checks
     self._last_rivian_points_latlon: list[tuple[float, float]] | None = None
@@ -440,6 +443,8 @@ class RouteEngine:
   def _clear_rematch_stall(self) -> None:
     self._rematch_stalled_hash = None
     self._pending_rematch_xt = None
+    self._dense_rematch_done = False
+    self._dense_rematch_xt = None
 
   def _store_rivian_points(self, handoff) -> None:
     pts = handoff.get("points") if isinstance(handoff, dict) else None
@@ -478,9 +483,10 @@ class RouteEngine:
     )
     xt_before = self._pending_rematch_xt
     self._pending_rematch_xt = None
-    if needs and rematch_failed_to_improve(
-      xt_after_m=xt_after, xt_before_m=xt_before, v_ego_ms=self._v_ego_ms,
-    ):
+    self._dense_rematch_done = True
+    self._dense_rematch_xt = xt_before
+    # One dense attempt: any remaining divergence latches immediately.
+    if needs:
       self._rematch_stalled_hash = handoff.get("hash")
       cloudlog.event(
         "navd.rivian_rematch_stalled",
@@ -488,8 +494,6 @@ class RouteEngine:
         cross_track_before_m=round(xt_before, 1) if xt_before is not None else None,
         polyline_hash=self._rematch_stalled_hash,
       )
-    elif not needs:
-      self._clear_rematch_stall()
 
   def recompute_route(self, gps_ok: bool):
     if self.last_position is None:
@@ -561,6 +565,21 @@ class RouteEngine:
 
     # Google Maps off-route: Mapbox-matched geometry drifted, or ego recovered onto Rivian
     needs_dev, xt_m, div_idx = self._google_maps_deviation(handoff)
+    # The immediate post-rematch sample may miss a divergence that reappears on a
+    # later tick. Suppress another dense request while ego remains on Rivian's route.
+    if (needs_dev and self._dense_rematch_done and self._rematch_stalled_hash is None
+        and handoff is not None and self.last_position is not None and handoff.get("points")
+        and ego_distance_to_rivian_m(self.last_position, handoff["points"]) <= EGO_OFF_RIVIAN_M):
+      self._rematch_stalled_hash = handoff.get("hash")
+      cloudlog.event(
+        "navd.rivian_rematch_stalled",
+        cross_track_m=round(xt_m, 1),
+        cross_track_before_m=(round(self._dense_rematch_xt, 1)
+                              if self._dense_rematch_xt is not None else None),
+        polyline_hash=self._rematch_stalled_hash,
+        reason="divergence_after_dense_rematch",
+      )
+      needs_dev = False
     if needs_dev:
       self.deviation_counter += 1
       self.previously_deviated = True
