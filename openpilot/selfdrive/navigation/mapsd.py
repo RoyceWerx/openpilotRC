@@ -6,7 +6,7 @@ import numpy as np
 import openpilot.cereal.messaging as messaging
 from msgq.visionipc import VisionIpcServer
 from openpilot.cereal.visionipc import VisionStreamType
-from openpilot.common.realtime import Ratekeeper
+from openpilot.common.realtime import Ratekeeper, config_background_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
@@ -15,6 +15,15 @@ from openpilot.selfdrive.navigation.route import RouteTracker
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 
 RETRY_SECONDS = 10
+
+
+def configure_process_scheduling() -> None:
+  # Map tile decode/render is useful but not safety-critical; keep it off the
+  # big RT cores so it cannot starve selfdrived/camerad/locationd.
+  try:
+    config_background_process()
+  except Exception:
+    cloudlog.exception("mapsd: failed to set core affinity")
 
 
 class MapsD:
@@ -64,6 +73,7 @@ class MapsD:
 
 
 def main():
+  configure_process_scheduling()
   rk = Ratekeeper(20.0)
   sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute'])
   server = VisionIpcServer('mapsd')

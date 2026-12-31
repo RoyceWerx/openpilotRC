@@ -28,6 +28,13 @@ class Priority:
   CTRL_HIGH = 53
 
 
+# Little cores shared with locationd/paramsd/etc. Big cores 4–7 host the
+# safety-critical RT daemons (selfdrived/controlsd/card on 4, ui on 5,
+# camerad/plannerd/radard on 6, modeld on 7) and must stay free of heavy
+# background work such as mapsd / webrtcd.
+BACKGROUND_AFFINITY_CORES = [0, 1, 2, 3]
+
+
 def drop_realtime() -> None:
   if sys.platform == 'linux' and not PC:
     os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
@@ -36,6 +43,11 @@ def drop_realtime() -> None:
 def set_core_affinity(cores: list[int]) -> None:
   if sys.platform == 'linux' and not PC:
     os.sched_setaffinity(0, cores)
+
+
+def config_background_process(cores: list[int] | None = None) -> None:
+  """Pin non-safety-critical daemons off the realtime big cores."""
+  set_core_affinity(BACKGROUND_AFFINITY_CORES if cores is None else cores)
 
 
 def config_realtime_process(cores: int | list[int], priority: int) -> None:

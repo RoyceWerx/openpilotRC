@@ -22,10 +22,20 @@ from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy,
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.schema import generate_field
 from openpilot.common.params import Params
+from openpilot.common.realtime import config_background_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import messaging, log
 
 SESSION_TIMEOUT_SECONDS = 300
+
+
+def configure_process_scheduling() -> None:
+  # Livestream encode/bridge work is CPU-heavy (esp. native 1344x760) but not
+  # safety-critical; keep it on the little cores so it cannot starve RT daemons.
+  try:
+    config_background_process()
+  except Exception:
+    cloudlog.exception("webrtcd: failed to set core affinity")
 
 
 # ice candidate parser for logging
@@ -538,6 +548,8 @@ def main():
   parser.add_argument("--host", type=str, default=None, help="Host to listen on")
   parser.add_argument("--port", type=int, default=5001, help="Port to listen on")
   args = parser.parse_args()
+
+  configure_process_scheduling()
 
   opview = Params().get_bool("OpviewEnabled")
   if opview:

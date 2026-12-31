@@ -26,6 +26,14 @@ UBLOX_SOS_ACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x01\x00\x00\x00"
 UBLOX_SOS_NACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x00\x00\x00\x00"
 UBLOX_BACKUP_RESTORE_MSG = b"\xb5\x62\x09\x14\x08\x00\x03"
 UBLOX_ASSIST_ACK = b"\xb5\x62\x13\x60\x08\x00"
+# UBX-UPD-SOS create/clear (cmd 0 / cmd 1). Create NACKs when a backup is already
+# present — typical after restore-on-boot until the host clears it.
+UBLOX_SOS_CREATE = b"\xb5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xec"
+UBLOX_SOS_CLEAR = b"\xb5\x62\x09\x14\x04\x00\x01\x00\x00\x00\x22\xf0"
+
+# Rate-limit opportunistic almanac-store failure noise (every 5 min otherwise).
+ALMANAC_FAIL_LOG_INTERVAL_SEC = 60 * 60
+_last_almanac_fail_log: float | None = None
 
 def set_power(enabled: bool) -> None:
   gpio_init(GPIO.UBLOX_SAFEBOOT_N, True)
@@ -93,7 +101,8 @@ class TTYPigeon:
   def set_baud(self, baud: int) -> None:
     self.tty.baudrate = baud
 
-  def wait_for_ack(self, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK, timeout: float = 0.5) -> bool:
+  def wait_for_ack(self, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK, timeout: float = 0.5,
+                   *, log_errors: bool = True) -> bool:
     dat = b''
     st = time.monotonic()
     while True:
@@ -101,10 +110,12 @@ class TTYPigeon:
       if ack in dat:
         return True
       elif nack in dat:
-        cloudlog.error("Received NACK from ublox")
+        if log_errors:
+          cloudlog.error("Received NACK from ublox")
         return False
       elif time.monotonic() - st > timeout:
-        cloudlog.error("No response from ublox")
+        if log_errors:
+          cloudlog.error("No response from ublox")
         raise TimeoutError('No response from ublox')
       time.sleep(0.001)
 
@@ -150,16 +161,43 @@ def send_time(pigeon: TTYPigeon) -> None:
   ))
   pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
 
-def save_almanac(pigeon: TTYPigeon) -> None:
-  # store almanac in flash
-  pigeon.send(b"\xB5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xEC")
+def clear_almanac_backup(pigeon: TTYPigeon) -> bool:
+  """Clear flash SOS backup so a subsequent create can succeed.
+
+  u-blox recommends clearing after a successful restore-on-boot; without this,
+  mid-drive create attempts NACK forever while GPS fix remains healthy.
+  """
+  pigeon.send(UBLOX_SOS_CLEAR)
   try:
-    if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK):
+    return pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK, log_errors=False)
+  except TimeoutError:
+    return False
+
+
+def save_almanac(pigeon: TTYPigeon) -> bool:
+  """Opportunistically store almanac/BBR backup in flash.
+
+  Returns True on SOS create ACK. Failures do not affect live GPS and are
+  logged at warning with rate limiting — not as hard errors — so real ublox
+  config/init NACKs stay loud.
+  """
+  global _last_almanac_fail_log
+
+  # Create NACKs if a backup is already present (common after restore-on-boot).
+  clear_almanac_backup(pigeon)
+  pigeon.send(UBLOX_SOS_CREATE)
+  try:
+    if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK, log_errors=False):
       cloudlog.info("Done storing almanac")
-    else:
-      cloudlog.error("Error storing almanac")
+      return True
   except TimeoutError:
     pass
+
+  now = time.monotonic()
+  if _last_almanac_fail_log is None or now - _last_almanac_fail_log >= ALMANAC_FAIL_LOG_INTERVAL_SEC:
+    cloudlog.warning("Error storing almanac")
+    _last_almanac_fail_log = now
+  return False
 
 def init_baudrate(pigeon: TTYPigeon):
   # ublox default setting on startup is 9600 baudrate
@@ -237,6 +275,8 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
       restore_status = pigeon.wait_for_backup_restore_status()
       if restore_status == 2:
         cloudlog.warning("almanac backup restored")
+        # u-blox: clear after a successful restore so later SOS creates can ACK
+        clear_almanac_backup(pigeon)
       elif restore_status == 3:
         cloudlog.warning("no almanac backup found")
       else:
