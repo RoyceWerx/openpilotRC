@@ -205,9 +205,11 @@ class Controls(ControlsExt):
     if self.LaC_angle is not None:
       # always publish the angle: the carcontroller steers on it in angle mode
       # and gates the torque-to-angle handoff on it in torque mode
+      model_valid = bool(self.sm.valid['modelV2'] and self.sm.alive['modelV2'])
       _, lateral_output, angle_log = self.LaC_angle.update(CC.latActive, CS, self.VM, lp,
                                                            self.steer_limited_by_safety, self.desired_curvature,
-                                                           self.calibrated_pose, curvature_limited, lat_delay)
+                                                           self.calibrated_pose, curvature_limited, lat_delay,
+                                                           model_big=bool(model_v2.big), model_valid=model_valid)
       if self.angle_steering:
         lac_log = angle_log
       else:
