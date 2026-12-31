@@ -14,11 +14,28 @@ def _adapter_class():
   from jetlink.openpilot.stock import Stock
 
   class Adapter(Stock):
-    """Stock openpilot, with MADS: lateral-only driving, armed or paused, counts as in control."""
+    """Stock openpilot, with MADS: lateral-only driving, armed or paused, counts as in control
+    except during a confirmed full stop with the driver holding the brake — so a ready Jetlink
+    model can rejoin at a red light without a full MADS cancel. Never hot-swaps while moving."""
     IN_CONTROL_SERVICES = Stock.IN_CONTROL_SERVICES + ('selfdriveStateSP',)
+    # Below this, treat the car as stopped for Jetlink re-promote (m/s)
+    SWAP_VEGO_MAX = 0.1
 
     def engaged(self, sm) -> bool:
-      return super().engaged(sm) or sm['selfdriveStateSP'].mads.enabled
+      # Full openpilot engagement always blocks a model swap
+      if super().engaged(sm):
+        return True
+      cs = sm['carState']
+      v_ego = float(getattr(cs, 'vEgo', 0.0) or 0.0)
+      # Never hot-swap models while moving
+      if v_ego >= self.SWAP_VEGO_MAX:
+        return True
+      standstill = bool(getattr(cs, 'standstill', False))
+      brake_pressed = bool(getattr(cs, 'brakePressed', False))
+      # Confirmed full stop with brake: allow Jetlink re-promote even if MADS is armed/paused
+      if standstill and v_ego < self.SWAP_VEGO_MAX and brake_pressed:
+        return False
+      return bool(sm['selfdriveStateSP'].mads.enabled)
 
     def action_function(self):
       """Stock modeld's action function, also taking the blendful callback that modeld_v2 always passes.
