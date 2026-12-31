@@ -236,6 +236,26 @@ def test_cross_track_detects_urban_drift():
   assert needs and xt2 > rm.XT_URBAN_M and div is not None
 
 
+def test_already_driven_divergence_does_not_trigger_rematch():
+  """Past Mapbox drift behind ego must not keep forcing dense rematches."""
+  pts = _straight_points(40, spacing_m=50.0)
+  # First half of matched is ~90 m east; second half sits on the Rivian line
+  matched = []
+  for i, (lat, _) in enumerate(pts):
+    matched.append((0.00085, lat) if i < 20 else (0.0, lat))
+  # Whole-route XT still looks bad (already-driven half)
+  assert rm.max_cross_track_m(matched, pts) > rm.XT_URBAN_M
+  # Ego mid-ahead on Rivian: ahead-only XT is fine → no rematch
+  ego = (0.0, pts[25][0])
+  ahead_xt = rm.max_cross_track_m(matched, pts, ego_lonlat=ego)
+  assert ahead_xt < rm.XT_URBAN_M
+  needs, xt, div = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=ego, v_ego_ms=12.0,
+  )
+  assert not needs and xt < rm.XT_URBAN_M and div is None
+
+
 def test_cross_track_highway_threshold_is_looser():
   pts = _straight_points(40, spacing_m=100.0)
   # ~70 m offset: over urban threshold, under highway threshold
@@ -272,6 +292,37 @@ def test_recovery_rematch_when_ego_returns_to_rivian():
     ego_lonlat=ego_on, v_ego_ms=15.0, previously_deviated=True,
   )
   assert needs2  # recovery: ego on Rivian after a prior drift
+
+
+def test_rematch_stalled_suppresses_until_ego_leaves():
+  """Persistent Mapbox/Rivian disagreement must not rematch-loop while ego stays on Rivian."""
+  pts = _straight_points(30, spacing_m=50.0)
+  matched = [(0.001, lat) for lat, _ in pts]  # ~110 m east
+  ego_on = (0.0, pts[10][0])
+  needs, xt, _ = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=ego_on, v_ego_ms=12.0, rematch_stalled=True,
+  )
+  assert not needs and xt > rm.XT_URBAN_M
+  # Ego leaves Rivian corridor → rematch allowed again
+  ego_off = (0.002, pts[10][0])  # ~220 m east
+  needs2, _, _ = rm.route_deviation_needs_rematch(
+    matched_lonlat=matched, rivian_points_latlon=pts,
+    ego_lonlat=ego_off, v_ego_ms=12.0, rematch_stalled=True,
+  )
+  assert needs2
+  assert rm.ego_distance_to_rivian_m(ego_off, pts) > rm.EGO_OFF_RIVIAN_M
+
+
+def test_rematch_failed_to_improve_helper():
+  # Still over urban thresh and only ~5 m better → stall
+  assert rm.rematch_failed_to_improve(xt_after_m=90.0, xt_before_m=95.0, v_ego_ms=12.0)
+  # Under urban threshold → success
+  assert not rm.rematch_failed_to_improve(xt_after_m=50.0, xt_before_m=95.0, v_ego_ms=12.0)
+  # Improved by ≥ REMATCH_IMPROVE_M while still over thresh → allow another try
+  assert not rm.rematch_failed_to_improve(xt_after_m=70.0, xt_before_m=100.0, v_ego_ms=12.0)
+  # No before measurement, still over thresh → stall
+  assert rm.rematch_failed_to_improve(xt_after_m=90.0, xt_before_m=None, v_ego_ms=12.0)
 
 
 def test_dense_rematch_packs_vias_near_divergence():

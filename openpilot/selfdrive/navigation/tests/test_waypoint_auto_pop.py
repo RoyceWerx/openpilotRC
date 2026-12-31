@@ -28,6 +28,7 @@ def _install_navd_stubs():
       ROUTE_SOURCE_RIVIAN="rivian",
       bearings_param=MagicMock(),
       read_nav_route_handoff=MagicMock(return_value=None),
+      rematch_failed_to_improve=MagicMock(return_value=False),
       route_deviation_needs_rematch=MagicMock(return_value=(False, 0.0, None)),
       sample_constrained_coordinates=MagicMock(),
       sample_dense_rematch_coordinates=MagicMock(),
@@ -92,14 +93,18 @@ class TestPassedWaypointAutoPop(unittest.TestCase):
     self.assertLess(haversine_m(0.0, 0.0, via1[0], via1[1]), WAYPOINT_ARRIVAL_M)
     self.assertGreater(haversine_m(0.0, 0.0, via2[0], via2[1]), WAYPOINT_ARRIVAL_M)
 
-    n = eng.maybe_pop_passed_waypoints(gps_ok=True)
-    self.assertEqual(n, 1)
-    self.assertEqual(values["NavDestinationWaypoints"], [via2])
+    with patch("openpilot.selfdrive.navigation.navd.cloudlog") as clog:
+      n = eng.maybe_pop_passed_waypoints(gps_ok=True)
+      self.assertEqual(n, 1)
+      self.assertEqual(values["NavDestinationWaypoints"], [via2])
+      clog.event.assert_called_with("navd.waypoint_auto_pop", popped=1, remaining=1)
 
-    # Remaining persists (reroute-safe)
-    n = eng.maybe_pop_passed_waypoints(gps_ok=True)
-    self.assertEqual(n, 0)
-    self.assertEqual(values["NavDestinationWaypoints"], [via2])
+    # Remaining persists (reroute-safe); no log when nothing popped
+    with patch("openpilot.selfdrive.navigation.navd.cloudlog") as clog:
+      n = eng.maybe_pop_passed_waypoints(gps_ok=True)
+      self.assertEqual(n, 0)
+      self.assertEqual(values["NavDestinationWaypoints"], [via2])
+      clog.event.assert_not_called()
 
   def test_outside_radius_not_popped(self):
     values: dict = {}

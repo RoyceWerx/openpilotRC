@@ -16,9 +16,10 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, local_meters
 from openpilot.selfdrive.navigation.rivian_route_match import (
   DEVIATION_COUNTER_MIN, NAV_ROUTE_FILE, ROUTE_SOURCE_FALLBACK, ROUTE_SOURCE_RIVIAN,
-  bearings_param, read_nav_route_handoff, route_deviation_needs_rematch,
-  sample_constrained_coordinates, sample_dense_rematch_coordinates,
-  update_route_source, validate_handoff, waypoints_param,
+  bearings_param, read_nav_route_handoff, rematch_failed_to_improve,
+  route_deviation_needs_rematch, sample_constrained_coordinates,
+  sample_dense_rematch_coordinates, update_route_source, validate_handoff,
+  waypoints_param,
 )
 
 REROUTE_DISTANCE = 25
@@ -223,6 +224,9 @@ class RouteEngine:
     self.deviation_recompute_hold = 0
     self.previously_deviated = False
     self._pending_dense_divergence: int | None = None  # set when a dense rematch is requested
+    # Polyline hash for which a dense rematch failed to improve XT (suppress rematch thrash)
+    self._rematch_stalled_hash: str | None = None
+    self._pending_rematch_xt: float | None = None  # XT at the moment a dense rematch was forced
     self._v_ego_ms: float | None = None
 
     # Until the GPS has a fix after a cold start, route from where the car was last seen.
@@ -297,6 +301,7 @@ class RouteEngine:
       self.params.put("NavDestinationWaypoints", remaining)
     else:
       self.params.remove("NavDestinationWaypoints")
+    cloudlog.event("navd.waypoint_auto_pop", popped=popped, remaining=len(remaining))
     return popped
 
   def _rivian_handoff(self, destination):
@@ -320,13 +325,49 @@ class RouteEngine:
     """Cross-track of Mapbox-matched route vs Rivian Google Maps polyline."""
     if handoff is None or self.route_source != ROUTE_SOURCE_RIVIAN:
       return False, 0.0, None
+    stalled = (
+      self._rematch_stalled_hash is not None
+      and handoff.get("hash") == self._rematch_stalled_hash
+    )
     return route_deviation_needs_rematch(
       matched_lonlat=self._matched_route_lonlat(),
       rivian_points_latlon=handoff.get("points"),
       ego_lonlat=self.last_position,
       v_ego_ms=self._v_ego_ms,
       previously_deviated=self.previously_deviated,
+      rematch_stalled=stalled,
     )
+
+  def _clear_rematch_stall(self) -> None:
+    self._rematch_stalled_hash = None
+    self._pending_rematch_xt = None
+
+  def _evaluate_rematch_stall(self, handoff, *, was_dense: bool) -> None:
+    """After a Directions apply, latch rematch stall if dense rematch did not help."""
+    if not was_dense or handoff is None or self.route_source != ROUTE_SOURCE_RIVIAN:
+      return
+    needs, xt_after, _ = route_deviation_needs_rematch(
+      matched_lonlat=self._matched_route_lonlat(),
+      rivian_points_latlon=handoff.get("points"),
+      ego_lonlat=self.last_position,
+      v_ego_ms=self._v_ego_ms,
+      previously_deviated=False,
+      rematch_stalled=False,
+    )
+    xt_before = self._pending_rematch_xt
+    self._pending_rematch_xt = None
+    if needs and rematch_failed_to_improve(
+      xt_after_m=xt_after, xt_before_m=xt_before, v_ego_ms=self._v_ego_ms,
+    ):
+      self._rematch_stalled_hash = handoff.get("hash")
+      cloudlog.event(
+        "navd.rivian_rematch_stalled",
+        cross_track_m=round(xt_after, 1),
+        cross_track_before_m=round(xt_before, 1) if xt_before is not None else None,
+        polyline_hash=self._rematch_stalled_hash,
+      )
+    elif not needs:
+      self._clear_rematch_stall()
 
   def recompute_route(self, gps_ok: bool):
     if self.last_position is None:
@@ -346,6 +387,7 @@ class RouteEngine:
       self.requested_polyline_hash = None
       self.requested_stop_index = None
       self._pending_dense_divergence = None
+      self._clear_rematch_stall()
       return
     new_destination = (destination['longitude'], destination['latitude'])
 
@@ -365,6 +407,9 @@ class RouteEngine:
       and self.requested_stop_index is not None
       and stop_index != self.requested_stop_index
     )
+    # Fresh Rivian geometry / stop → allow rematch again (route line genuinely changed)
+    if polyline_changed or stop_changed or new_destination != self.requested_destination:
+      self._clear_rematch_stall()
 
     self.recompute_hold -= 1
     self.polyline_recompute_hold -= 1
@@ -399,6 +444,7 @@ class RouteEngine:
       if force_deviation:
         self.deviation_recompute_hold = DEVIATION_REROUTE_HOLD
         self._pending_dense_divergence = div_idx
+        self._pending_rematch_xt = xt_m
         cloudlog.event(
           "navd.rivian_route_deviation",
           cross_track_m=round(xt_m, 1),
@@ -407,6 +453,7 @@ class RouteEngine:
         )
       else:
         self._pending_dense_divergence = None
+        self._pending_rematch_xt = None
       self.calculate_route(new_destination, stop_index=stop_index)
       self.reroute_counter = 0
       self.deviation_counter = 0
@@ -508,6 +555,7 @@ class RouteEngine:
         try:
           r, _ = self._request_directions(constrained_coords, token, lang)
           if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
+            self._evaluate_rematch_stall(handoff, was_dense=dense_div is not None)
             return
           cloudlog.event("navd.rivian_constrained_empty", error=True)
         except requests.exceptions.RequestException:
@@ -520,6 +568,7 @@ class RouteEngine:
               )
               r, _ = self._request_directions(fallback_coords, token, lang)
               if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
+                self._evaluate_rematch_stall(handoff, was_dense=True)
                 return
             except requests.exceptions.RequestException:
               cloudlog.exception("navd.rivian_constrained_retry_failed")
@@ -538,6 +587,15 @@ class RouteEngine:
       r, _ = self._request_directions(coords, token, lang)
       if self._apply_route_response(r, ROUTE_SOURCE_FALLBACK, polyline_hash if constrained_coords else None,
                                     stop_index=stop_index):
+        # Fallback route: if this was a dense rematch attempt that still disagrees, stall
+        if dense_div is not None and handoff is not None:
+          self._rematch_stalled_hash = handoff.get("hash")
+          cloudlog.event(
+            "navd.rivian_rematch_stalled",
+            cross_track_m=None,
+            reason="mapbox_fallback",
+            polyline_hash=self._rematch_stalled_hash,
+          )
         return
       self.clear_route()
 

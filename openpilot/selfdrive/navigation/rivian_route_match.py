@@ -37,11 +37,16 @@ XT_HIGHWAY_M = 100.0
 HIGHWAY_SPEED_MS = 22.0  # ~50 mph — above this, use the highway threshold
 # Ego is "back on" the Rivian polyline when closer than this (recovery rematch).
 EGO_ON_RIVIAN_M = 25.0
+# Ego left the Rivian corridor — clear a stalled rematch latch so we can try again.
+EGO_OFF_RIVIAN_M = 60.0
 # Debounce consecutive frames of significant drift before forcing a dense rematch.
 DEVIATION_COUNTER_MIN = 3
 # Dense rematch packs more vias near the divergence; still capped by Directions limit.
 DENSE_REMATCH_RADIUS_M = 800.0
 DENSE_REMATCH_FRACTION = 0.55  # share of via budget spent inside the radius
+# After a dense rematch, require this much XT improvement (or under-threshold) to retry.
+# Otherwise Mapbox/Rivian persistent disagreement would rematch every DEVIATION_REROUTE_HOLD.
+REMATCH_IMPROVE_M = 15.0
 
 
 def polyline_hash(encoded: str) -> str:
@@ -311,24 +316,44 @@ def _point_to_polyline_m(lon: float, lat: float, poly_lonlat: list[tuple[float, 
   return best
 
 
+def trim_lonlat_ahead(points_lonlat: list[tuple[float, float]],
+                      ego_lonlat: tuple[float, float]) -> list[tuple[float, float]]:
+  """Keep matched/route points from nearest-to-ego through the end (drop already-driven)."""
+  if not points_lonlat:
+    return []
+  if len(points_lonlat) == 1:
+    return list(points_lonlat)
+  start = _nearest_index(points_lonlat, ego_lonlat[0], ego_lonlat[1])
+  ahead = points_lonlat[start:]
+  # Need ≥2 points for segment distance; if ego is on the last vertex, keep a short tail
+  return ahead if len(ahead) >= 2 else points_lonlat[max(0, len(points_lonlat) - 2):]
+
+
 def max_cross_track_m(matched_lonlat: list[tuple[float, float]],
                      rivian_points_latlon: list[tuple[float, float]],
-                     *, sample_stride: int = 1) -> float:
+                     *, sample_stride: int = 1,
+                     ego_lonlat: tuple[float, float] | None = None) -> float:
   """Worst-case meters of Mapbox-matched coords off the Rivian Google Maps polyline.
 
   `matched_lonlat` is [(lon, lat), ...] (navRoute / Directions geometry).
   `rivian_points_latlon` is [(lat, lon), ...] from decode_polyline.
+
+  When `ego_lonlat` is set, only the ahead-of-ego portion of the matched route is
+  scored — already-driven Mapbox divergence must not keep forcing rematches.
   """
   if not matched_lonlat or len(rivian_points_latlon) < MIN_POLYLINE_POINTS:
+    return 0.0
+  scored = trim_lonlat_ahead(matched_lonlat, ego_lonlat) if ego_lonlat is not None else matched_lonlat
+  if not scored:
     return 0.0
   rivian = [(lon, lat) for lat, lon in rivian_points_latlon]
   stride = max(1, int(sample_stride))
   worst = 0.0
-  for i in range(0, len(matched_lonlat), stride):
-    lon, lat = matched_lonlat[i]
+  for i in range(0, len(scored), stride):
+    lon, lat = scored[i]
     worst = max(worst, _point_to_polyline_m(lon, lat, rivian))
   # Always include the last matched point
-  lon, lat = matched_lonlat[-1]
+  lon, lat = scored[-1]
   worst = max(worst, _point_to_polyline_m(lon, lat, rivian))
   return worst
 
@@ -344,15 +369,32 @@ def ego_distance_to_rivian_m(ego_lonlat: tuple[float, float],
 
 def find_divergence_index(matched_lonlat: list[tuple[float, float]],
                           rivian_points_latlon: list[tuple[float, float]],
-                          threshold_m: float) -> int | None:
+                          threshold_m: float,
+                          *, ego_lonlat: tuple[float, float] | None = None) -> int | None:
   """Index along the Rivian polyline nearest the first matched point past threshold_m."""
   if not matched_lonlat or len(rivian_points_latlon) < MIN_POLYLINE_POINTS:
     return None
+  scored = trim_lonlat_ahead(matched_lonlat, ego_lonlat) if ego_lonlat is not None else matched_lonlat
   rivian = [(lon, lat) for lat, lon in rivian_points_latlon]
-  for lon, lat in matched_lonlat:
+  for lon, lat in scored:
     if _point_to_polyline_m(lon, lat, rivian) > threshold_m:
       return _nearest_index(rivian, lon, lat)
   return None
+
+
+def rematch_failed_to_improve(*, xt_after_m: float, xt_before_m: float | None,
+                              v_ego_ms: float | None = None) -> bool:
+  """True when a dense rematch still exceeds threshold and did not improve enough.
+
+  Used to latch rematch suppression so Mapbox/Rivian persistent disagreement cannot
+  thrash Directions every few seconds.
+  """
+  thresh = xt_threshold_m(v_ego_ms)
+  if xt_after_m <= thresh:
+    return False
+  if xt_before_m is None:
+    return True
+  return (xt_before_m - xt_after_m) < REMATCH_IMPROVE_M
 
 
 def route_deviation_needs_rematch(
@@ -362,14 +404,23 @@ def route_deviation_needs_rematch(
   ego_lonlat: tuple[float, float] | None,
   v_ego_ms: float | None = None,
   previously_deviated: bool = False,
+  rematch_stalled: bool = False,
 ) -> tuple[bool, float, int | None]:
   """Decide whether Mapbox-matched geometry has drifted off Rivian Google Maps.
 
   Returns (needs_rematch, cross_track_m, divergence_index).
+
+  Cross-track is measured on the ahead-of-ego matched geometry only.
+
   Triggers when:
-    - matched route cross-track vs Rivian exceeds urban/highway threshold, or
+    - ahead matched route cross-track vs Rivian exceeds urban/highway threshold, or
     - we previously drifted and ego has returned onto the Rivian polyline
       (recovery rematch so Mapbox snaps back to Google Maps).
+
+  When `rematch_stalled` is True (prior dense rematch did not improve), XT-based and
+  recovery rematches are suppressed unless ego has left the Rivian corridor
+  (`EGO_OFF_RIVIAN_M`) — then rematch is allowed again.
+
   Fail-safe: missing inputs → no rematch (caller keeps the current route).
   """
   if not matched_lonlat or not rivian_points_latlon or ego_lonlat is None:
@@ -377,17 +428,31 @@ def route_deviation_needs_rematch(
   if len(rivian_points_latlon) < MIN_POLYLINE_POINTS or len(matched_lonlat) < 2:
     return False, 0.0, None
 
-  # Subsample long geometries so hot-path cost stays bounded
-  stride = max(1, len(matched_lonlat) // 40)
-  xt = max_cross_track_m(matched_lonlat, rivian_points_latlon, sample_stride=stride)
+  # Subsample long geometries so hot-path cost stays bounded (ahead portion only)
+  ahead = trim_lonlat_ahead(matched_lonlat, ego_lonlat)
+  stride = max(1, len(ahead) // 40)
+  xt = max_cross_track_m(matched_lonlat, rivian_points_latlon, sample_stride=stride,
+                         ego_lonlat=ego_lonlat)
   thresh = xt_threshold_m(v_ego_ms)
-  div_idx = find_divergence_index(matched_lonlat, rivian_points_latlon, thresh) if xt > thresh else None
+  div_idx = (
+    find_divergence_index(matched_lonlat, rivian_points_latlon, thresh, ego_lonlat=ego_lonlat)
+    if xt > thresh else None
+  )
+
+  ego_xt = ego_distance_to_rivian_m(ego_lonlat, rivian_points_latlon)
+
+  if rematch_stalled:
+    # Persistent Mapbox/Rivian disagreement: only rematch once ego actually leaves
+    if ego_xt > EGO_OFF_RIVIAN_M:
+      return True, xt, div_idx if div_idx is not None else _nearest_index(
+        [(lon, lat) for lat, lon in rivian_points_latlon], ego_lonlat[0], ego_lonlat[1],
+      )
+    return False, xt, None
 
   if xt > thresh:
     return True, xt, div_idx
 
   if previously_deviated:
-    ego_xt = ego_distance_to_rivian_m(ego_lonlat, rivian_points_latlon)
     if ego_xt <= EGO_ON_RIVIAN_M:
       # Ego back on Rivian corridor — rematch even if Mapbox still hugs the wrong road
       return True, xt, _nearest_index(
