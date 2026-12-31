@@ -60,13 +60,21 @@ class TestSpeedLeadScale(unittest.TestCase):
     assert 0.0 < s1 < s2 < s3 < 1.0
 
 
+class TestUpdatedConstants(unittest.TestCase):
+  def test_dec30_tightened_defaults(self):
+    assert LEAD_GAIN_S == 0.06
+    assert RATE_DEADBAND_DPS == 15.0
+    assert RATE_FILTER_TAU == 0.25
+    assert LEAD_SLEW_RATE_DPS == 8.0
+
+
 class TestSoftDeadband(unittest.TestCase):
   def test_inside_deadband_is_zero(self):
     assert soft_deadband(0.0) == 0.0
     assert soft_deadband(RATE_DEADBAND_DPS) == 0.0
     assert soft_deadband(-RATE_DEADBAND_DPS) == 0.0
     assert soft_deadband(3.0) == 0.0
-    assert soft_deadband(5.9) == 0.0
+    assert soft_deadband(14.9) == 0.0
 
   def test_excess_passed_continuously(self):
     assert soft_deadband(RATE_DEADBAND_DPS + 3.0) == 3.0
@@ -87,10 +95,11 @@ class TestRivianLatLeadNominal(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=12.0, lat_active=True)
-    rate = 40.0  # deg/s — well above 6 dps deadband after filter settles
+    # Need gain*(rate - deadband) >= 3° → rate >= 15 + 3/0.06 = 65 dps
+    rate = 80.0
     max_step = LEAD_SLEW_RATE_DPS * DT_DEFAULT + 1e-9
     prev_lead = 0.0
-    for _ in range(120):
+    for _ in range(400):
       angle += rate * DT_DEFAULT
       out = lead.update(angle, v_ego=12.0, lat_active=True)
       assert abs(lead.lead_deg - prev_lead) <= max_step
@@ -102,7 +111,7 @@ class TestRivianLatLeadNominal(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=10.0, lat_active=True)
-    rate = 12.0  # filtered settles near 12; excess = 12 - 6 = 6 → target lead = 0.6
+    rate = 25.0  # filtered settles near 25; excess = 25 - 15 = 10 → target lead = 0.6
     for _ in range(int(RATE_FILTER_TAU / DT_DEFAULT) * 8):
       angle += rate * DT_DEFAULT
       out = lead.update(angle, v_ego=10.0, lat_active=True)
@@ -134,7 +143,7 @@ class TestStraightRoadDeadband(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=12.0, lat_active=True)
-    # 3 deg/s << 6.0 deadband — even after filter settles, lead target is 0
+    # 3 deg/s << 15.0 deadband — even after filter settles, lead target is 0
     for _ in range(100):
       angle += 3.0 * DT_DEFAULT
       out = lead.update(angle, v_ego=12.0, lat_active=True)
@@ -197,7 +206,7 @@ class TestNoisyQuantized100Hz(unittest.TestCase):
     and a smooth monotonic lead on a constant-rate ramp.
     """
     lead = RivianLatLead(dt=DT_DEFAULT)
-    true_rate = 15.0  # deg/s — above 6 dps deadband after filtering
+    true_rate = 30.0  # deg/s — above 15 dps deadband after filtering
     n = 500
     leads: list[float] = []
     outs: list[float] = []
@@ -219,7 +228,7 @@ class TestNoisyQuantized100Hz(unittest.TestCase):
     )
     # Lead should be non-negative and eventually near expected steady target
     assert all(x >= -1e-9 for x in settled_leads)
-    # Steady target ≈ gain * (15 - 6) = 0.9, within slew/filter/hold tolerance
+    # Steady target ≈ gain * (30 - 15) = 0.9, within slew/filter/hold tolerance
     assert settled_leads[-1] > 0.5
     assert settled_leads[-1] <= LEAD_ANGLE_MAX_DEG + 1e-9
     # Monotonic non-decreasing lead after settle (hold band freezes residual ripple)
@@ -242,8 +251,8 @@ class TestSafetyZeroEffect(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=10.0, lat_active=True)
-    for _ in range(30):
-      angle += 20.0 * DT_DEFAULT
+    for _ in range(120):
+      angle += 40.0 * DT_DEFAULT
       lead.update(angle, v_ego=10.0, lat_active=True)
     assert lead.lead_deg != 0.0
     out = lead.update(20.0, v_ego=10.0, lat_active=False)
@@ -255,8 +264,8 @@ class TestSafetyZeroEffect(unittest.TestCase):
     lead = RivianLatLead(dt=DT_DEFAULT)
     angle = 0.0
     lead.update(angle, v_ego=10.0, lat_active=True)
-    for _ in range(30):
-      angle += 20.0 * DT_DEFAULT
+    for _ in range(120):
+      angle += 40.0 * DT_DEFAULT
       lead.update(angle, v_ego=10.0, lat_active=True)
     out = lead.update(20.0, v_ego=10.0, lat_active=True, steering_pressed=True)
     assert out == 20.0

@@ -16,7 +16,7 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, local_meters
 from openpilot.selfdrive.navigation.rivian_route_match import (
   DEVIATION_COUNTER_MIN, NAV_ROUTE_FILE, ROUTE_SOURCE_FALLBACK, ROUTE_SOURCE_RIVIAN,
-  bearings_param, read_nav_route_handoff, rematch_failed_to_improve,
+  bearings_param, max_cross_track_m, read_nav_route_handoff, rematch_failed_to_improve,
   route_deviation_needs_rematch, sample_constrained_coordinates,
   sample_dense_rematch_coordinates, update_route_source, validate_handoff,
   waypoints_param,
@@ -30,6 +30,15 @@ RECOMPUTE_HOLD = 10  # updates (seconds) between route requests; a new destinati
 POLYLINE_REROUTE_HOLD = 3  # updates between Rivian Google Maps polyline-change recalcs (debounce)
 # Debounce between Google Maps off-route dense rematches (separate from off-route ego hold)
 DEVIATION_REROUTE_HOLD = 5
+# Rivian progress refreshes (prefix-trim / ETA) change polyline_hash without leaving the corridor.
+# Ahead cross-track at/under this keeps PR #23's rematch stall latch and skips force_polyline.
+SAME_CORRIDOR_XT_M = 30.0
+# GPS sanity gate: reject poor fixes and single-tick teleports that would corrupt step_idx / vias.
+GPS_HACC_MAX_M = 35.0
+GPS_JUMP_FLOOR_M = 40.0
+GPS_JUMP_MIN_SPEED_MS = 10.0
+GPS_JUMP_FACTOR = 2.5
+GPS_TELEPORT_CONFIRM_N = 3
 LAST_POSITION_PARAM = "LastGPSPositionFused"  # mapd's fallback position; gps_fuser also saves it every 60 s, navd at stops
 LAST_POSITION_MIN_MOVE = 50  # meters moved before the saved position is updated
 LAST_POSITION_PERIOD = 300  # seconds between saves while moving; a stop is saved right away
@@ -228,6 +237,12 @@ class RouteEngine:
     self._rematch_stalled_hash: str | None = None
     self._pending_rematch_xt: float | None = None  # XT at the moment a dense rematch was forced
     self._v_ego_ms: float | None = None
+    # Last Rivian Google Maps points [(lat, lon), ...] used for matching / same-corridor checks
+    self._last_rivian_points_latlon: list[tuple[float, float]] | None = None
+    # GPS teleport hold: candidate (lon, lat, bearing) + consecutive consistent confirmations
+    self._gps_candidate: tuple[float, float, float] | None = None
+    self._gps_candidate_count = 0
+    self._gps_prev_mono: float | None = None
 
     # Until the GPS has a fix after a cold start, route from where the car was last seen.
     # A real fix replaces it, and the usual off-route check reroutes if the car moved.
@@ -239,17 +254,101 @@ class RouteEngine:
     self.api = Api(self.params.get("DongleId")) if self.mapbox_token is None else None
     self.mapbox_host = "https://api.mapbox.com" if self.mapbox_token is not None else API_HOST.rstrip('/') + '/v1/nav'
 
+  def _gps_max_jump_m(self, *, v_ego: float, gps_speed: float, dt: float) -> float:
+    """Single-tick jump threshold (m): floor 40 m, or 2.5× max(v, gps_speed, 10)×dt."""
+    return max(GPS_JUMP_FLOOR_M, max(v_ego, gps_speed, GPS_JUMP_MIN_SPEED_MS) * dt * GPS_JUMP_FACTOR)
+
+  def _accept_gps_fix(self, gps, *, now_mono: float | None = None) -> bool:
+    """Gate last_position updates: reject no-fix, poor hAcc, and unconfirmed teleports.
+
+    Returns True when this tick's fix was applied to last_position / last_bearing.
+    A held teleport never pops waypoints or drives step_idx / recompute.
+    """
+    if gps is None or not bool(getattr(gps, "hasFix", False)):
+      return False
+    try:
+      hacc = float(getattr(gps, "horizontalAccuracy", 0.0) or 0.0)
+    except (TypeError, ValueError):
+      hacc = 0.0
+    if hacc > GPS_HACC_MAX_M:
+      return False
+
+    try:
+      lon = float(gps.longitude)
+      lat = float(gps.latitude)
+      bearing = float(getattr(gps, "bearingDeg", 0.0) or 0.0)
+    except (TypeError, ValueError, AttributeError):
+      return False
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+      return False
+
+    speed_raw = getattr(gps, "speed", None)
+    try:
+      gps_speed = float(speed_raw) if speed_raw is not None else 0.0
+    except (TypeError, ValueError):
+      gps_speed = 0.0
+    if not math.isfinite(gps_speed):
+      gps_speed = 0.0
+    v_ego = float(self._v_ego_ms) if self._v_ego_ms is not None else gps_speed
+
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    dt = 1.0 if self._gps_prev_mono is None else max(now - self._gps_prev_mono, 1e-3)
+    self._gps_prev_mono = now
+    max_jump = self._gps_max_jump_m(v_ego=v_ego, gps_speed=gps_speed, dt=dt)
+
+    if self.last_position is not None:
+      jump = haversine_m(self.last_position[0], self.last_position[1], lon, lat)
+      if jump > max_jump:
+        # Hold until GPS_TELEPORT_CONFIRM_N consecutive consistent fixes agree.
+        if self._gps_candidate is not None:
+          cand_jump = haversine_m(self._gps_candidate[0], self._gps_candidate[1], lon, lat)
+          if cand_jump <= max_jump:
+            self._gps_candidate = (lon, lat, bearing)
+            self._gps_candidate_count += 1
+          else:
+            self._gps_candidate = (lon, lat, bearing)
+            self._gps_candidate_count = 1
+        else:
+          self._gps_candidate = (lon, lat, bearing)
+          self._gps_candidate_count = 1
+
+        if self._gps_candidate_count < GPS_TELEPORT_CONFIRM_N:
+          cloudlog.event(
+            "navd.gps_teleport_held",
+            jump_m=round(jump, 1),
+            max_jump_m=round(max_jump, 1),
+            confirm=self._gps_candidate_count,
+          )
+          return False
+
+        lon, lat, bearing = self._gps_candidate
+        self._gps_candidate = None
+        self._gps_candidate_count = 0
+        cloudlog.event("navd.gps_teleport_confirmed", jump_m=round(jump, 1))
+      else:
+        self._gps_candidate = None
+        self._gps_candidate_count = 0
+    else:
+      self._gps_candidate = None
+      self._gps_candidate_count = 0
+
+    self.last_position = (lon, lat)
+    self.last_bearing = bearing
+    if speed_raw is not None and math.isfinite(gps_speed):
+      self._v_ego_ms = gps_speed
+    return True
+
   def update(self):
     self.sm.update(0)
 
     source = latest_gps_source(self.sm)
-    gps_ok = source is not None
-    if gps_ok:
+    gps_ok = False
+    if source is not None:
       gps = self.sm[source]
-      self.last_position, self.last_bearing = (gps.longitude, gps.latitude), gps.bearingDeg
-      speed = getattr(gps, 'speed', None)
-      self._v_ego_ms = float(speed) if speed is not None else self._v_ego_ms
-      self.save_last_position(speed)
+      gps_ok = self._accept_gps_fix(gps)
+      if gps_ok:
+        speed = getattr(gps, 'speed', None)
+        self.save_last_position(speed)
     # Pop already-passed via stops before any reroute so Mapbox never routes
     # back to a waypoint the R1S has already driven through. Strictly requires
     # a current GPS fix — never pop from a stale saved last_position alone.
@@ -342,6 +441,29 @@ class RouteEngine:
     self._rematch_stalled_hash = None
     self._pending_rematch_xt = None
 
+  def _store_rivian_points(self, handoff) -> None:
+    pts = handoff.get("points") if isinstance(handoff, dict) else None
+    if isinstance(pts, list) and len(pts) >= 2:
+      self._last_rivian_points_latlon = [(float(lat), float(lon)) for lat, lon in pts]
+
+  def _same_corridor_polyline_refresh(self, handoff) -> bool:
+    """True when a new Rivian polyline hash is a same-corridor progress refresh.
+
+    Prefix-trims / ETA updates change the Google-encoded string (and hash) but
+    leave ahead-of-ego geometry within SAME_CORRIDOR_XT_M of the previously
+    matched Rivian corridor — do not clear PR #23's stall latch or force_polyline.
+    """
+    if handoff is None or self._last_rivian_points_latlon is None or self.last_position is None:
+      return False
+    new_pts = handoff.get("points")
+    if not isinstance(new_pts, list) or len(new_pts) < 2:
+      return False
+    new_lonlat = [(float(lon), float(lat)) for lat, lon in new_pts]
+    xt = max_cross_track_m(
+      new_lonlat, self._last_rivian_points_latlon, ego_lonlat=self.last_position,
+    )
+    return xt <= SAME_CORRIDOR_XT_M
+
   def _evaluate_rematch_stall(self, handoff, *, was_dense: bool) -> None:
     """After a Directions apply, latch rematch stall if dense rematch did not help."""
     if not was_dense or handoff is None or self.route_source != ROUTE_SOURCE_RIVIAN:
@@ -387,6 +509,7 @@ class RouteEngine:
       self.requested_polyline_hash = None
       self.requested_stop_index = None
       self._pending_dense_divergence = None
+      self._last_rivian_points_latlon = None
       self._clear_rematch_stall()
       return
     new_destination = (destination['longitude'], destination['latitude'])
@@ -407,6 +530,27 @@ class RouteEngine:
       and self.requested_stop_index is not None
       and stop_index != self.requested_stop_index
     )
+    # Same-corridor Rivian progress refresh (prefix-trim / ETA): advance hash, keep stall.
+    if (
+      polyline_changed
+      and not stop_changed
+      and new_destination == self.requested_destination
+      and self._same_corridor_polyline_refresh(handoff)
+    ):
+      if (
+        self._rematch_stalled_hash is not None
+        and self._rematch_stalled_hash == self.requested_polyline_hash
+      ):
+        self._rematch_stalled_hash = polyline_hash
+      self.requested_polyline_hash = polyline_hash
+      self._store_rivian_points(handoff)
+      cloudlog.event(
+        "navd.rivian_same_corridor_refresh",
+        polyline_hash=polyline_hash,
+        rematch_stalled=self._rematch_stalled_hash is not None,
+      )
+      polyline_changed = False
+
     # Fresh Rivian geometry / stop → allow rematch again (route line genuinely changed)
     if polyline_changed or stop_changed or new_destination != self.requested_destination:
       self._clear_rematch_stall()
@@ -555,6 +699,7 @@ class RouteEngine:
         try:
           r, _ = self._request_directions(constrained_coords, token, lang)
           if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
+            self._store_rivian_points(handoff)
             self._evaluate_rematch_stall(handoff, was_dense=dense_div is not None)
             return
           cloudlog.event("navd.rivian_constrained_empty", error=True)
@@ -568,6 +713,7 @@ class RouteEngine:
               )
               r, _ = self._request_directions(fallback_coords, token, lang)
               if self._apply_route_response(r, ROUTE_SOURCE_RIVIAN, polyline_hash, stop_index=stop_index):
+                self._store_rivian_points(handoff)
                 self._evaluate_rematch_stall(handoff, was_dense=True)
                 return
             except requests.exceptions.RequestException:

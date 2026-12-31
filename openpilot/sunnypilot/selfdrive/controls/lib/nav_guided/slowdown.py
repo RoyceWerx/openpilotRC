@@ -114,6 +114,12 @@ TARGET_OFFSET_S = 1.0
 NAV_STALE_S = 3.0
 EXIT_LC_MIN_SPEED = 20.0 * CV.MPH_TO_MS
 
+# Maneuver-stability dwell: block aggressive aTarget until type/modifier hold steady.
+# Transient rematch instruction flips (< 0.8 s) must not stab TARGET_ACCEL_MIN on a straightaway.
+MANEUVER_STABILITY_DWELL_S = 0.8
+MANEUVER_DISTANCE_JITTER_M = 5.0  # tolerate minor GPS jitter while still "approaching"
+AGGRESSIVE_DECEL_M_S2 = -0.25  # aTarget below this requires a stable maneuver dwell
+
 
 def slowdown_start_distance(v_ego: float, v_target: float, *,
                             floor_m: float, ceiling_m: float,
@@ -268,6 +274,11 @@ class NavGuidedSlowdown:
     self._last_raw_tick_time: float | None = None
     self._in_desire_window = False
     self._route_source_frame = -10_000
+    # (maneuverType, maneuverModifier) dwell tracker for aggressive-decel gate
+    self._stability_type: str | None = None
+    self._stability_modifier: str | None = None
+    self._stability_distance: float | None = None
+    self._stability_elapsed_s = 0.0
 
   def _update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
@@ -311,6 +322,41 @@ class NavGuidedSlowdown:
     except Exception:
       pass
 
+  def _reset_maneuver_stability(self) -> None:
+    self._stability_type = None
+    self._stability_modifier = None
+    self._stability_distance = None
+    self._stability_elapsed_s = 0.0
+
+  def _maneuver_stable_for_aggressive_decel(self, maneuver_type: str, maneuver_modifier: str,
+                                            distance: float) -> bool:
+    """True after MANEUVER_STABILITY_DWELL_S of unchanged type/modifier approaching the apex.
+
+    Distance must be non-increasing within MANEUVER_DISTANCE_JITTER_M. A type/modifier
+    flip or large upward distance jump resets the dwell — transient rematch blips cannot
+    command aTarget < AGGRESSIVE_DECEL_M_S2. Real turns from >100 m easily satisfy this
+    before slowdown onset.
+    """
+    mtype = (maneuver_type or "").strip().lower()
+    mmod = (maneuver_modifier or "").strip().lower()
+    if (mtype, mmod) != (self._stability_type, self._stability_modifier):
+      self._stability_type = mtype
+      self._stability_modifier = mmod
+      self._stability_distance = float(distance)
+      self._stability_elapsed_s = 0.0
+      return False
+
+    prev = self._stability_distance if self._stability_distance is not None else float(distance)
+    if float(distance) > prev + MANEUVER_DISTANCE_JITTER_M:
+      self._stability_distance = float(distance)
+      self._stability_elapsed_s = 0.0
+      return False
+
+    if float(distance) < prev:
+      self._stability_distance = float(distance)
+    self._stability_elapsed_s += DT_MDL
+    return self._stability_elapsed_s + 1e-9 >= MANEUVER_STABILITY_DWELL_S
+
   def _reset_tracking(self) -> None:
     self._frozen.reset()
     self._distance.reset()
@@ -318,6 +364,7 @@ class NavGuidedSlowdown:
     self._maneuver_key = None
     self._in_desire_window = False
     self._pre_action.reset()
+    self._reset_maneuver_stability()
 
   def _turn_speed_ok(self, v_ego: float, *, roundabout: bool = False) -> bool:
     """Same LaneTurnValue clamp as NavGuidedDesire._turn_speed_ok."""
@@ -597,6 +644,7 @@ class NavGuidedSlowdown:
       self._last_raw_tick_time = None
       self._in_desire_window = False
       self._pre_action.reset()
+      self._reset_maneuver_stability()
 
     recv = float(sm.recv_time.get("navInstruction", 0.0) or 0.0)
     if recv <= 0.0:
@@ -709,6 +757,15 @@ class NavGuidedSlowdown:
     v_t, a_t = compute_nav_slowdown_target(
       v_ego, a_ego, distance, v_maneuver, start_m, a_prev_cmd=self._prev_a_cmd,
     )
+    # Defense-in-depth: require stable maneuver dwell before aggressive braking.
+    # Fail-safe when nav is stale/missing is handled above (release / reset).
+    stable = self._maneuver_stable_for_aggressive_decel(
+      getattr(ni, "maneuverType", "") or "",
+      getattr(ni, "maneuverModifier", "") or "",
+      distance,
+    )
+    if not stable and a_t < AGGRESSIVE_DECEL_M_S2:
+      a_t = AGGRESSIVE_DECEL_M_S2
     if v_t >= V_CRUISE_UNSET - 1.0 or not math.isfinite(v_t) or v_t >= v_cruise:
       # Chained follow-up still ahead: do not soft-release / accel toward cruise
       if chained is not None and self.is_active:
