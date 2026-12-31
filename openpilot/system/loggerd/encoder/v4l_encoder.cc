@@ -252,9 +252,15 @@ V4LEncoder::V4LEncoder(const EncoderInfo &encoder_info, int in_width, int in_hei
     }
   } else {
     if (encoder_info.is_live) {
+      // H.264 High Level 3.1 MaxFS is 3600 macroblocks (e.g. 1280×720).
+      // comma four native livestream 1344×760 needs 4032 MBs → Level 4.0.
+      // Keep Level 3.1 for smaller live streams (tizi 1152×720, etc.).
+      const int live_h264_level = (out_width * out_height > 1280 * 720)
+                                   ? V4L2_MPEG_VIDEO_H264_LEVEL_4_0
+                                   : V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
       struct v4l2_control ctrls[] = {
         { .id = V4L2_CID_MPEG_VIDEO_H264_PROFILE, .value = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH},
-        { .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL, .value = V4L2_MPEG_VIDEO_H264_LEVEL_3_1},
+        { .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL, .value = live_h264_level},
         { .id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE, .value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC},
         { .id = V4L2_CID_MPEG_VIDC_VIDEO_H264_CABAC_MODEL, .value = V4L2_CID_MPEG_VIDC_VIDEO_H264_CABAC_MODEL_0},
       };

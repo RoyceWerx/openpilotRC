@@ -273,14 +273,116 @@ def _bundle_display_name(bundle: Any) -> str | None:
   return None
 
 
+def _hex_digest(value: Any, *, min_len: int = 8) -> str | None:
+  """Normalize a hex digest string; None when missing / not hex-like."""
+  if not isinstance(value, str):
+    return None
+  s = value.strip().lower()
+  if len(s) < min_len:
+    return None
+  # Allow short prefixes (planSha8) and full sha256
+  if any(c not in "0123456789abcdef" for c in s):
+    return None
+  return s
+
+
+def _bundle_onnx_sha256(bundle: Any) -> str | None:
+  """ONNX / artifact sha256 from a ModelManager bundle dict (or None)."""
+  if not isinstance(bundle, dict):
+    return None
+  for key in ("onnx_sha256", "onnxSha256", "sha256"):
+    digest = _hex_digest(bundle.get(key), min_len=16)
+    if digest is not None:
+      return digest
+  # Artifact download digests (supercombo / chunked)
+  try:
+    for model in bundle.get("models") or []:
+      if not isinstance(model, dict):
+        continue
+      artifact = model.get("artifact") or {}
+      if not isinstance(artifact, dict):
+        continue
+      uri = artifact.get("downloadUri") or artifact.get("download_uri") or {}
+      if isinstance(uri, dict):
+        digest = _hex_digest(uri.get("sha256"), min_len=16)
+        if digest is not None:
+          return digest
+  except Exception:
+    return None
+  return None
+
+
+def _bundle_slot(bundle: Any) -> str | None:
+  """Best-effort slot / ref / index label from an ActiveBundle dict."""
+  if not isinstance(bundle, dict):
+    return None
+  for key in ("slot", "ref", "internalName", "internal_name", "short_name", "shortName"):
+    value = bundle.get(key)
+    if isinstance(value, str) and value.strip():
+      return value.strip()
+  index = bundle.get("index")
+  if isinstance(index, int) and index >= 0:
+    return str(index)
+  return None
+
+
+def jetlink_model_identity(spec: Any = None, bundle: Any = None) -> dict[str, str]:
+  """Extract onnx / plan / slot identity from JetlinkSpec + ActiveBundleChestnut.
+
+  Params-only, no file I/O. Missing pieces are omitted (empty dict keys stay out).
+  JetlinkSpec.sha256 is the ONNX identity the Jetson built; plan hash is only
+  included when the spec/bundle already carries one (RiView falls back cleanly).
+  """
+  out: dict[str, str] = {}
+  spec_d = spec if isinstance(spec, dict) else {}
+  bundle_d = bundle if isinstance(bundle, dict) else {}
+
+  onnx = (
+    _hex_digest(spec_d.get("sha256"), min_len=16)
+    or _hex_digest(spec_d.get("onnxSha256") or spec_d.get("onnx_sha256"), min_len=16)
+    or _bundle_onnx_sha256(bundle_d)
+  )
+  if onnx is not None:
+    out["onnxSha256"] = onnx
+    out["onnx_sha256"] = onnx
+
+  plan = (
+    _hex_digest(spec_d.get("planSha") or spec_d.get("plan_sha") or spec_d.get("planSha256")
+                or spec_d.get("plan_sha256") or spec_d.get("engineSha") or spec_d.get("engine_sha"), min_len=8)
+    or _hex_digest(bundle_d.get("planSha") or bundle_d.get("plan_sha") or bundle_d.get("planSha256")
+                   or bundle_d.get("plan_sha256"), min_len=8)
+  )
+  if plan is not None:
+    plan8 = plan[:8]
+    out["planSha8"] = plan8
+    out["plan_sha8"] = plan8
+    out["planSha"] = plan
+    out["plan_sha"] = plan
+
+  slot = None
+  for raw in (spec_d.get("slot"), bundle_d.get("slot"), _bundle_slot(bundle_d)):
+    if isinstance(raw, str) and raw.strip():
+      slot = raw.strip()
+      break
+    if isinstance(raw, int) and raw >= 0:
+      slot = str(raw)
+      break
+  if slot:
+    out["slot"] = slot
+
+  return out
+
+
 def jetlink_telemetry(model_msg: Any = None, *,
                       big_model_name: str | None = None,
                       fallback_model_name: str | None = None,
-                      link_on: bool | None = None) -> dict[str, Any]:
+                      link_on: bool | None = None,
+                      model_identity: dict[str, str] | None = None) -> dict[str, Any]:
   """Build a RiView `jetlink` health object from modelV2 (+ optional ModelManager names).
 
   Fail-safe: missing model / absent fields → Chronos-style fallback defaults.
   Older RiView APKs ignore unknown JSON keys; this object is additive only.
+  Optional model_identity may include onnxSha256 / planSha8 / slot (and aliases).
   """
   big = False
   frame_s = 0.0
@@ -314,7 +416,7 @@ def jetlink_telemetry(model_msg: Any = None, *,
     model_name = (fallback_model_name or "").strip() or JETLINK_FALLBACK_MODEL_DEFAULT
     transport = ""
 
-  return {
+  out: dict[str, Any] = {
     "bigActive": big_active,
     "fallbackActive": fallback_active,
     "modelName": model_name,
@@ -322,6 +424,16 @@ def jetlink_telemetry(model_msg: Any = None, *,
     "drops": round(max(drops, 0.0), 2),
     "transport": transport,
   }
+
+  # Additive identity for RiView HUD / flagged moments (omit when unknown)
+  if big_active and isinstance(model_identity, dict):
+    for key in ("onnxSha256", "onnx_sha256", "planSha8", "plan_sha8", "planSha", "plan_sha", "slot",
+                "activeModelTag", "activeModel"):
+      value = model_identity.get(key)
+      if isinstance(value, str) and value.strip():
+        out[key] = value.strip()
+
+  return out
 
 
 def slim(service: str, msg: Any) -> Any:
