@@ -821,6 +821,97 @@ class TestRivianGoogleMapsMatch(unittest.TestCase):
       self.assertGreaterEqual(get.call_count, 1)
       self.assertTrue(dense.called)
 
+  def test_dense_rematch_stalls_when_cross_track_does_not_improve(self):
+    """Unimproved dense rematch must latch and stop thrashing every hold window."""
+    pts = [(i * 50.0 / 111320.0, 0.0) for i in range(40)]
+    encoded = self._encode_latlon(pts)
+    dest = {"latitude": pts[-1][0], "longitude": 0.0}
+    self.values["NavDestination"] = dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=encoded, destination=dest, updated_at=self.NOW, stop_index=0,
+    )
+    self.engine.last_position = (0.0, pts[5][0])
+    self.engine._v_ego_ms = 12.0
+    # Mapbox keeps returning a parallel corridor ~90 m east (cannot snap to Rivian)
+    drifted_steps = [
+      {"geometry": {"coordinates": [[0.00085, lat] for lat, _ in pts]}, "distance": 2000,
+       "duration": 120, "bannerInstructions": []},
+    ]
+    drifted = mapbox_response(drifted_steps)
+    with patch("requests.get", return_value=drifted), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((0.0, pts[-1][0]), stop_index=0)
+    self.assertEqual(self.engine.route_source, rivian_rm.ROUTE_SOURCE_RIVIAN)
+    self.engine.deviation_recompute_hold = 0
+    self.engine.recompute_hold = 99
+    self.engine.polyline_recompute_hold = 99
+
+    with patch("requests.get", return_value=drifted) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      for _ in range(rivian_rm.DEVIATION_COUNTER_MIN + 1):
+        self.engine.recompute_route(gps_ok=True)
+      self.assertEqual(get.call_count, 1)
+      self.assertEqual(self.engine._rematch_stalled_hash, rivian_rm.polyline_hash(encoded))
+
+      # Hold expires and counter would fire again — stall must suppress further rematches
+      self.engine.deviation_recompute_hold = 0
+      for _ in range(20):
+        self.engine.recompute_route(gps_ok=True)
+        self.engine.deviation_recompute_hold = 0
+      self.assertEqual(get.call_count, 1)
+
+      # Genuine Rivian polyline change clears the stall and rematches
+      alt_pts = [(lat, 0.0002) for lat, _ in pts]  # slight east shift of Rivian line
+      alt = self._encode_latlon(alt_pts)
+      rivian_rm.write_nav_route_handoff(
+        self.route_file, polyline=alt, destination=dest, updated_at=self.NOW, stop_index=0,
+      )
+      self.engine.polyline_recompute_hold = 0
+      self.engine.recompute_route(gps_ok=True)
+      self.assertGreaterEqual(get.call_count, 2)
+      self.assertIsNone(self.engine._rematch_stalled_hash)
+
+  def test_already_driven_matched_divergence_does_not_rematch(self):
+    """Divergence only on already-driven Mapbox geometry must not force rematch."""
+    pts = [(i * 50.0 / 111320.0, 0.0) for i in range(40)]
+    encoded = self._encode_latlon(pts)
+    dest = {"latitude": pts[-1][0], "longitude": 0.0}
+    self.values["NavDestination"] = dest
+    rivian_rm.write_nav_route_handoff(
+      self.route_file, polyline=encoded, destination=dest, updated_at=self.NOW, stop_index=0,
+    )
+    self.engine.last_position = (0.0, pts[5][0])
+    self.engine._v_ego_ms = 12.0
+    ok = mapbox_response([
+      {"geometry": {"coordinates": [[0.0, lat] for lat, _ in pts]}, "distance": 2000, "duration": 120,
+       "bannerInstructions": []},
+    ])
+    with patch("requests.get", return_value=ok), \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      self.engine.calculate_route((0.0, pts[-1][0]), stop_index=0)
+
+    # Past half drifted; ahead half on Rivian. Ego mid-ahead on Rivian.
+    past = [np.array([[0.00085, lat], [0.00085, lat + 0.0002]], dtype=np.float64)
+            for lat, _ in pts[:20:2]]
+    ahead = [np.array([[0.0, lat], [0.0, lat + 0.0002]], dtype=np.float64)
+             for lat, _ in pts[20::2]]
+    self.engine.route_geometry = past + ahead
+    self.engine.step_idx = len(past)
+    self.engine.route = [{"distance": 100, "duration": 10, "bannerInstructions": []}] * len(self.engine.route_geometry)
+    self.engine.last_position = (0.0, pts[25][0])
+    self.engine._v_ego_ms = 12.0
+    self.engine.deviation_recompute_hold = 0
+    self.engine.recompute_hold = 99
+    self.engine.polyline_recompute_hold = 99
+
+    with patch("requests.get", return_value=ok) as get, \
+         patch("openpilot.selfdrive.navigation.navd.time.time", return_value=self.NOW):
+      for _ in range(10):
+        self.engine.recompute_route(gps_ok=True)
+        self.engine.deviation_recompute_hold = 0
+      self.assertEqual(get.call_count, 0)
+      self.assertIsNone(self.engine._rematch_stalled_hash)
+
   def test_multi_stop_clears_stale_maneuvers_before_rematch(self):
     """Stop advance clears the finished leg's route before the next Directions call."""
     response = mapbox_response([
